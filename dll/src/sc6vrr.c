@@ -4130,6 +4130,41 @@ static void hook_enable_hdr(void *settings, char enable, int nits) {
           game_enable, nits, curve == 1000 ? 5 : 6, curve);
 }
 
+/* When HDR turns on, the viewport (FD3D11Viewport::EnableHDR) calls a vendor
+ * function to switch the monitor to HDR. DXMT reports an AMD vendor ID, so the
+ * game calls SetHDRMonitorModeAMD. That function reads the display flags from
+ * the AGS (AMD GPU Services) device table before it calls agsSetDisplayMode.
+ * agsInit fails under DXMT (no AMD driver), so the game left the AGS context
+ * and the device table NULL, and the read crashed (measured 2026-11-17:
+ * access violation at +0x120f196, reading 0x40). macOS needs no monitor mode
+ * switch for EDR, so the guard skips the call while AGS is not initialized. */
+#define ADDR_HDR_MONITOR_AMD 0x14120f150ull /* SetHDRMonitorModeAMD(display, enable, gamut, max, min, mid, ...) */
+#define ADDR_AGS_CONTEXT 0x1442af030ull     /* AGSContext*, NULL after a failed agsInit */
+
+typedef void (*hdr_monitor_amd_fn)(uint32_t display, char enable, int gamut, float max_nits, float min_nits,
+                                   float mid_nits, float extra);
+static hdr_monitor_amd_fn orig_hdr_monitor_amd;
+
+static void hook_hdr_monitor_amd(uint32_t display, char enable, int gamut, float max_nits, float min_nits,
+                                 float mid_nits, float extra) {
+  if (!*(void *volatile *)ADDR(ADDR_AGS_CONTEXT)) {
+    log_msg("hdr: SetHDRMonitorModeAMD(display %u, enable %d) skipped: AGS not initialized", display, enable);
+    return;
+  }
+  orig_hdr_monitor_amd(display, enable, gamut, max_nits, min_nits, mid_nits, extra);
+}
+
+static void install_hdr_amd_guard(void) {
+  if (!bytes_match(ADDR(ADDR_HDR_MONITOR_AMD), "40535556574881ecb80000000f29b424a0000000")) {
+    log_msg("hdr: SetHDRMonitorModeAMD prologue mismatch; AMD guard not installed");
+    return;
+  }
+  MH_STATUS st = MH_CreateHook(ADDR(ADDR_HDR_MONITOR_AMD), hook_hdr_monitor_amd, (void **)&orig_hdr_monitor_amd);
+  if (st == MH_OK)
+    st = MH_EnableHook(ADDR(ADDR_HDR_MONITOR_AMD));
+  log_msg("hdr: SetHDRMonitorModeAMD guard %s (%d)", st == MH_OK ? "installed" : "failed", st);
+}
+
 static void install_hdr(void) {
   if (!bytes_match(ADDR(ADDR_ENABLE_HDR), "48895c2418555741574883ec2065488b042558000000488b") ||
       !bytes_match(ADDR(ADDR_CVAR_SET_INT), "48895c2408574883ec30418bd8488bf9448bc2488d4c2420")) {
@@ -4140,6 +4175,7 @@ static void install_hdr(void) {
   if (st == MH_OK)
     st = MH_EnableHook(ADDR(ADDR_ENABLE_HDR));
   log_msg("hdr: EnableHDRDisplayOutput hook %s (%d)", st == MH_OK ? "installed" : "failed", st);
+  install_hdr_amd_guard();
 }
 
 /* ---------- setup -------------------------------------------------------- */
