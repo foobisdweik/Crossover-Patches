@@ -517,12 +517,18 @@ PipelineArchive::AddRenderPipeline(WMTRenderPipelineInfo &info) {
       return;
     /* Metal names a pipeline it cannot write by its place in the archive. Loaded pipelines come first, so with an
        empty archive the add number here is close to that place (inferred). */
+    std::string label = std::string("raster=") + (info.rasterization_enabled ? "1" : "0") +
+                        " vertex=" + FunctionName(info.vertex_function) +
+                        " fragment=" + FunctionName(info.fragment_function);
     WARN(
-        "PipelineArchive: add ", added_.load(std::memory_order_relaxed) + 1, " (archive was ",
-        archive_loaded_ ? "loaded" : "empty", "): raster=", info.rasterization_enabled ? 1 : 0,
-        " vertex=", FunctionName(info.vertex_function), " fragment=", FunctionName(info.fragment_function)
+        "PipelineArchive: add ", add_number_.fetch_add(1, std::memory_order_relaxed) + 1, " (archive was ",
+        archive_loaded_ ? "loaded" : "empty", "): ", label
     );
     AddToArchive(pso);
+    {
+      std::lock_guard<mullion::mutex> pending_lock(pending_mutex_);
+      pending_.push_back({WMT::Reference<WMT::Object>(pso), std::move(label)});
+    }
   }
   added_.fetch_add(1, std::memory_order_relaxed);
   archive_dirty_.store(true);
@@ -577,6 +583,10 @@ PipelineArchive::AddComputePipeline(WMTComputePipelineInfo &info) {
     if (!pso)
       return;
     AddToArchive(pso);
+    {
+      std::lock_guard<mullion::mutex> pending_lock(pending_mutex_);
+      pending_.push_back({WMT::Reference<WMT::Object>(pso), "compute"});
+    }
   }
   added_.fetch_add(1, std::memory_order_relaxed);
   archive_dirty_.store(true);
@@ -764,6 +774,136 @@ PipelineArchive::DropAfterFailedWrite() {
   );
 }
 
+PipelineArchive::WriteResult
+PipelineArchive::WriteWith(
+    const std::vector<PendingAdd> &adds, const std::vector<size_t> &chosen, const std::string &path, bool from_file
+) {
+  WMT::Reference<WMT::Error> err;
+  auto archive = device_.newBinaryArchive(from_file ? archive_path_.c_str() : nullptr, err);
+  if (!archive)
+    return WriteResult::stop;
+  {
+    std::lock_guard<mullion::mutex> lock(add_mutex_);
+    for (auto index : chosen)
+      archive.add(adds[index].pipeline);
+  }
+  err = nullptr;
+  if (!archive.serialize(path.c_str(), err)) {
+    /* a fault: drop the handle without a release, as SaveIfDirty does */
+    archive.handle = NULL_OBJECT_HANDLE;
+    return WriteResult::stop;
+  }
+  return err ? WriteResult::refused : WriteResult::written;
+}
+
+bool
+PipelineArchive::FindRefused(
+    const std::vector<PendingAdd> &adds, size_t begin, size_t end, std::vector<bool> &refused, unsigned &budget
+) {
+  if (begin >= end)
+    return true;
+  if (!budget)
+    return false;
+  budget--;
+  std::vector<size_t> chosen;
+  for (size_t i = begin; i < end; i++)
+    chosen.push_back(i);
+  switch (WriteWith(adds, chosen, archive_path_ + ".probe", archive_loaded_)) {
+  case WriteResult::written:
+    return true;
+  case WriteResult::stop:
+    return false;
+  case WriteResult::refused:
+    break;
+  }
+  if (end - begin == 1) {
+    refused[begin] = true;
+    return true;
+  }
+  size_t middle = begin + (end - begin) / 2;
+  return FindRefused(adds, begin, middle, refused, budget) && FindRefused(adds, middle, end, refused, budget);
+}
+
+/* SC6 fork: Metal refuses some writes with "expecting 'fragment' stage in pipeline no. N", even when every new
+   pipeline has a fragment function. On 2026-11-17 it happened each time new pipelines were added to an archive
+   loaded from its file, but not when the archive started empty. A native Metal test that added a pipeline to the
+   same file wrote it without trouble. So the cause is still unknown. This keeps the loaded pipelines and every new
+   pipeline that Metal accepts:
+   1. Load the file again into a fresh archive, add all new pipelines, and write it.
+   2. If Metal refuses, write fresh copies with halves of the new pipelines to <archive>.probe, until each refused
+      pipeline is alone. The log names each one.
+   3. Write the file with the accepted pipelines.
+   The archive in memory stays off for the rest of the run, because Metal refused to write it. */
+void
+PipelineArchive::RecoverAfterFailedWrite() {
+  std::vector<PendingAdd> adds;
+  {
+    std::unique_lock<std::shared_mutex> lock(archive_rw_);
+    archive_handle_ = NULL_OBJECT_HANDLE;
+    std::lock_guard<mullion::mutex> pending_lock(pending_mutex_);
+    adds.swap(pending_);
+  }
+  if (adds.empty()) {
+    DropAfterFailedWrite();
+    return;
+  }
+  std::vector<size_t> all;
+  for (size_t i = 0; i < adds.size(); i++)
+    all.push_back(i);
+  auto result = WriteWith(adds, all, archive_path_, archive_loaded_);
+  if (result == WriteResult::written) {
+    WARN(
+        "PipelineArchive: wrote ", archive_path_, " again from its file with all ", adds.size(),
+        " new pipelines; the archive in memory is off for this run"
+    );
+    return;
+  }
+  std::vector<bool> refused(adds.size(), false);
+  unsigned budget = 40; /* each probe writes a whole archive; about 2 x log2(adds) probes per refused pipeline */
+  bool complete = result == WriteResult::refused && FindRefused(adds, 0, adds.size(), refused, budget);
+  WMTWriteCacheFile((archive_path_ + ".probe").c_str(), nullptr, 0);
+  if (!complete) {
+    WARN("PipelineArchive: could not find which new pipelines Metal refuses");
+    DropAfterFailedWrite();
+    return;
+  }
+  std::vector<size_t> accepted;
+  size_t first_refused = adds.size();
+  for (size_t i = 0; i < adds.size(); i++) {
+    if (!refused[i]) {
+      accepted.push_back(i);
+    } else {
+      if (first_refused == adds.size())
+        first_refused = i;
+      WARN("PipelineArchive: Metal refuses new pipeline ", i + 1, " of ", adds.size(), ": ", adds[i].label);
+    }
+  }
+  if (first_refused < adds.size()) {
+    /* tells whether the pipeline is refused by itself or only next to the loaded pipelines */
+    auto alone = WriteWith(adds, {first_refused}, archive_path_ + ".probe", false);
+    WMTWriteCacheFile((archive_path_ + ".probe").c_str(), nullptr, 0);
+    WARN(
+        "PipelineArchive: in an empty archive, Metal ",
+        alone == WriteResult::written ? "accepts" : alone == WriteResult::refused ? "also refuses" : "faulted on",
+        " new pipeline ", first_refused + 1
+    );
+  }
+  /* with no accepted pipeline, the file is already what it should be; writing an unchanged archive can move its
+     file away (seen in a native test) */
+  if (accepted.empty()) {
+    WARN("PipelineArchive: kept ", archive_path_, " unchanged; the archive in memory is off for this run");
+    return;
+  }
+  if (WriteWith(adds, accepted, archive_path_, archive_loaded_) == WriteResult::written) {
+    WARN(
+        "PipelineArchive: wrote ", archive_path_, " with ", accepted.size(), " of ", adds.size(),
+        " new pipelines; the archive in memory is off for this run"
+    );
+    return;
+  }
+  DropAfterFailedWrite();
+}
+
 void
 PipelineArchive::SaveIfDirty() {
   std::lock_guard<mullion::mutex> save_lock(save_mutex_);
@@ -780,10 +920,14 @@ PipelineArchive::SaveIfDirty() {
         WARN("PipelineArchive: Metal faulted writing ", archive_path_, "; the archive is off for this run");
         return;
       }
+      if (!err) {
+        std::lock_guard<mullion::mutex> pending_lock(pending_mutex_);
+        pending_.clear();
+      }
     }
     if (err) {
       WARN("PipelineArchive: cannot write ", archive_path_, ": ", err.description().getUTF8String());
-      DropAfterFailedWrite();
+      RecoverAfterFailedWrite();
     }
   }
   if (list_dirty_.exchange(false)) {

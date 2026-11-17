@@ -193,6 +193,26 @@ private:
   // turns the archive off and sets its file aside after Metal refuses to write it
   void DropAfterFailedWrite();
 
+  /* SC6 fork: a pipeline added since the last good write. The pipeline object keeps its descriptor (winemetal), so
+     it can be added again to a fresh copy of the archive file after Metal refuses a write. */
+  struct PendingAdd {
+    WMT::Reference<WMT::Object> pipeline;
+    std::string label;
+  };
+  enum class WriteResult { written, refused, stop };
+  /* loads the archive file again (or starts empty), adds the chosen pending pipelines, and writes the result to
+     path */
+  WriteResult WriteWith(const std::vector<PendingAdd> &adds, const std::vector<size_t> &chosen, const std::string &path,
+                        bool from_file);
+  // splits [begin, end) until each refused pipeline is alone; false when it had to stop early
+  bool FindRefused(const std::vector<PendingAdd> &adds, size_t begin, size_t end, std::vector<bool> &refused,
+                   unsigned &budget);
+  // after Metal refuses a write: saves the archive file with every new pipeline that Metal accepts
+  void RecoverAfterFailedWrite();
+  mullion::mutex pending_mutex_;
+  std::vector<PendingAdd> pending_; /* added under archive_rw_ shared, taken under archive_rw_ exclusive */
+  std::atomic<uint64_t> add_number_ = 0;
+
   std::shared_mutex archive_rw_;
   // one MTLBinaryArchive_add at a time (AddToArchive)
   mullion::mutex add_mutex_;

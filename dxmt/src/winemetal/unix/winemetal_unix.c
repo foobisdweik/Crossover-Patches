@@ -4009,7 +4009,9 @@ _MTLBinaryArchive_add(void *obj) {
       [archive addTileRenderPipelineFunctionsWithDescriptor:descriptor error:&err];
   }
 #endif
-  objc_setAssociatedObject(pipeline, &archive_descriptor, nil, OBJC_ASSOCIATION_RETAIN);
+  /* SC6 fork: the descriptor stays with the pipeline, so the pipeline can be added to another archive after Metal
+     refuses to write this one (d3d11_pipeline_archive.cpp, RecoverAfterFailedWrite). It goes when the pipeline
+     goes. */
   return STATUS_SUCCESS;
 }
 
