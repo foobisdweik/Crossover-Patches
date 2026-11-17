@@ -4122,12 +4122,16 @@ static void hook_enable_hdr(void *settings, char enable, int nits) {
   int curve = nits < 1500 ? 1000 : 2000; /* the game only has 1000- and 2000-nit tone curves */
   *(volatile uint8_t *)ADDR(ADDR_RHI_SUPPORTS_HDR) = 1;
   set(device, curve == 1000 ? 5 : 6, CVAR_SET_BY_DEVICE_PROFILE); /* 5/6 = ACES 1000/2000 nit scRGB */
-  set(gamut, 2, CVAR_SET_BY_DEVICE_PROFILE);                      /* 2 = Rec2020 */
+  /* SC6VRR_HDR_GAMUT picks r.HDR.Display.ColorGamut: 0 = Rec709, 1 = DCI-P3,
+   * 2 = Rec2020 (default). scRGB uses Rec709 primaries, so 0 tests whether a
+   * gamut mismatch causes the washed-out picture. */
+  int gamut_value = env_int("SC6VRR_HDR_GAMUT", 2);
+  set(gamut, gamut_value, CVAR_SET_BY_DEVICE_PROFILE);
   set(on, 1, CVAR_SET_BY_DEVICE_PROFILE);
   *((uint8_t *)settings + 0xec) = 1;           /* bUseHDRDisplayOutput */
   *(int32_t *)((uint8_t *)settings + 0xf0) = curve; /* HDRDisplayOutputNits */
-  log_msg("hdr: EnableHDRDisplayOutput(%d from game, %d nits): forced on, output device %d (ACES %d nit scRGB), gamut Rec2020",
-          game_enable, nits, curve == 1000 ? 5 : 6, curve);
+  log_msg("hdr: EnableHDRDisplayOutput(%d from game, %d nits): forced on, output device %d (ACES %d nit scRGB), gamut %d",
+          game_enable, nits, curve == 1000 ? 5 : 6, curve, gamut_value);
 }
 
 /* When HDR turns on, the viewport (FD3D11Viewport::EnableHDR) calls a vendor
