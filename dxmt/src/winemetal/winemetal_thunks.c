@@ -951,7 +951,8 @@ MTLDevice_newSpatialScaler(obj_handle_t device, const struct WMTFXSpatialScalerI
 WINEMETAL_API void
 MTLCommandBuffer_encodeTemporalScale(
     obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t depth,
-    obj_handle_t motion, obj_handle_t exposure, obj_handle_t fence, const struct WMTFXTemporalScalerProps *props
+    obj_handle_t motion, obj_handle_t exposure, obj_handle_t reactive, obj_handle_t fence,
+    const struct WMTFXTemporalScalerProps *props
 ) {
   struct unixcall_mtlcommandbuffer_temporal_scale params;
   params.cmdbuf = cmdbuf;
@@ -961,6 +962,7 @@ MTLCommandBuffer_encodeTemporalScale(
   params.depth = depth;
   params.motion = motion;
   params.exposure = exposure;
+  params.reactive = reactive;
   params.fence = fence;
   WMT_MEMPTR_SET(params.props, props);
   UNIX_CALL(58, &params);
@@ -1348,6 +1350,16 @@ SharedEventListener_destroy(obj_handle_t event_queue) {
 }
 
 WINEMETAL_API void
+WMTGetMemoryState(uint64_t *pressure, uint64_t *available) {
+  struct unixcall_get_memory_state params = {0};
+  UNIX_CALL(WMTUnixGetMemoryState, &params);
+  if (pressure)
+    *pressure = params.ret_pressure;
+  if (available)
+    *available = params.ret_available;
+}
+
+WINEMETAL_API void
 WMTGetOSVersion(uint64_t *major, uint64_t *minor, uint64_t *patch) {
   struct unixcall_get_os_version params;
   UNIX_CALL(111, &params);
@@ -1448,6 +1460,14 @@ WMTSetMetalShaderCachePath(const char *path) {
   params.ret_success = 0;
   UNIX_CALL(119, &params);
   return params.ret_success;
+}
+
+WINEMETAL_API void
+WMTRemoveOtherVersions(const char *stem, const char *kept) {
+  struct unixcall_remove_other_versions params;
+  WMT_MEMPTR_SET(params.stem, stem);
+  WMT_MEMPTR_SET(params.kept, kept);
+  UNIX_CALL(WMTUnixRemoveOtherVersions, &params);
 }
 
 WINEMETAL_API obj_handle_t
@@ -1590,6 +1610,13 @@ MTLDevice_supportsFXDenoisedScaler(obj_handle_t device, bool metal4) {
   params.ret = 0;
   UNIX_CALL(WMTUnixDeviceSupportsFXDenoisedScaler, &params);
   return params.ret;
+}
+
+WINEMETAL_API void
+MTLDevice_temporalScalerSupport(obj_handle_t device, struct WMTFXTemporalScalerSupport *support) {
+  struct unixcall_mtldevice_fxtemporalscalersupport params = {.device = device};
+  UNIX_CALL(WMTUnixDeviceTemporalScalerSupport, &params);
+  *support = params.support;
 }
 
 WINEMETAL_API bool
@@ -1863,6 +1890,13 @@ MTLResidencySet_commit(obj_handle_t residency_set) {
   struct unixcall_generic_obj_noret params;
   params.handle = residency_set;
   UNIX_CALL(136, &params);
+}
+
+WINEMETAL_API void
+MTLResidencySet_requestResidency(obj_handle_t residency_set) {
+  struct unixcall_generic_obj_noret params;
+  params.handle = residency_set;
+  UNIX_CALL(WMTUnixResidencySetRequestResidency, &params);
 }
 
 WINEMETAL_API void
@@ -2263,7 +2297,8 @@ MTLDevice_newTemporalScaler4(obj_handle_t device, const struct WMTFXTemporalScal
 WINEMETAL_API void
 MTL4CommandBuffer_encodeTemporalScale(
     obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t depth,
-    obj_handle_t motion, obj_handle_t exposure, obj_handle_t fence, const struct WMTFXTemporalScalerProps *props
+    obj_handle_t motion, obj_handle_t exposure, obj_handle_t reactive, obj_handle_t fence,
+    const struct WMTFXTemporalScalerProps *props
 ) {
   struct unixcall_mtlcommandbuffer_temporal_scale params;
   params.cmdbuf = cmdbuf;
@@ -2273,6 +2308,7 @@ MTL4CommandBuffer_encodeTemporalScale(
   params.depth = depth;
   params.motion = motion;
   params.exposure = exposure;
+  params.reactive = reactive;
   params.fence = fence;
   WMT_MEMPTR_SET(params.props, props);
   UNIX_CALL(WMTUnixMetal4TemporalScale, &params);

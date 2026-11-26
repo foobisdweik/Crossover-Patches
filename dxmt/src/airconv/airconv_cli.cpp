@@ -66,11 +66,9 @@ static cl::opt<bool>
 // SC6 fork: SM50_SHADER_FLAG bits added to the compilation's flags, for example 0x10000 for
 // SM50_SHADER_FLAG_SKIP_CBUFFER_BOUNDS, to see what a path switch of d3d11.dll changes (airconv_switches.hpp)
 static cl::opt<unsigned> ExtraShaderFlags("shader-flags", cl::init(0), cl::desc("SM50_SHADER_FLAG bits to add"));
-// SC6 fork: the Metal version the output targets (SM50_SHADER_METAL_VERSION), 400 as d3d11.dll uses on the SC6 machine
 // SC6 fork: a vertex shader packs its varyings and a pixel shader reads them packed, as d3d11.dll's
 // mullion.splitVaryings = False makes them for a pipeline without a geometry or tessellation stage
 static cl::opt<bool> PackedVaryings("packed-varyings", cl::init(false), cl::desc("Pack varyings into float4 registers"));
-static cl::opt<unsigned> MetalVersion("metal-version", cl::init(400), cl::desc("Metal version: 320 or 400"));
 
 // SC6 fork
 static cl::opt<bool> GSLayered(
@@ -82,9 +80,23 @@ static cl::opt<std::string> RootSignature(
   "root-signature", cl::desc("Bind resources as a serialized D3D12 root signature does (D3D12SerializeRootSignature)")
 );
 
+static cl::opt<SM50_SHADER_METAL_VERSION> MetalVersion(
+  "metal-version", cl::init(SM50_SHADER_METAL_320), cl::desc("Convert for a device of this Metal version"),
+  cl::values(
+    clEnumValN(SM50_SHADER_METAL_310, "310", "Metal 3.1"), clEnumValN(SM50_SHADER_METAL_320, "320", "Metal 3.2"),
+    clEnumValN(SM50_SHADER_METAL_400, "400", "Metal 4")
+  )
+);
+
 static cl::opt<bool> NoCustomBorder(
   "no-custom-border", cl::init(false),
   cl::desc("Leave out custom border colors, as a pipeline made before any sampler has one does")
+);
+
+static cl::opt<unsigned> TessellatorVertexSize(
+  "tessellator-vertex-size", cl::init(0),
+  cl::desc("Convert a tessellation pipeline's stage as a pipeline of a domain shader of vertices this large does, "
+           "without a geometry shader (SM50_SHADER_PSO_TESSELLATOR_DATA)")
 );
 
 static cl::opt<bool>
@@ -292,11 +304,18 @@ int main(int argc, char **argv) {
   }
 
   SM50_SHADER_COMMON_DATA data;
-  data.metal_version = SM50_SHADER_METAL_VERSION(MetalVersion.getValue());
+  data.metal_version = MetalVersion;
   data.flags = NoCustomBorder ? SM50_SHADER_FLAG_NO_CUSTOM_BORDER : SM50_SHADER_FLAG{};
   data.simd_width = 0; // no device to ask; a vertex shader's wave has no lane count here
   data.next = 0;
   data.type = SM50_SHADER_COMMON;
+  SM50_SHADER_PSO_TESSELLATOR_DATA tessellator{};
+  if (TessellatorVertexSize) {
+    tessellator.type = SM50_SHADER_PSO_TESSELLATOR;
+    tessellator.max_potential_tess_factor = 64;
+    tessellator.mesh_vertex_size = TessellatorVertexSize;
+    data.next = &tessellator;
+  }
   data.flags = SM50_SHADER_FLAG(data.flags | ExtraShaderFlags);
   // the CLI converts without SM50Compile*, so it opens the flags' scope itself
   mullion::AirconvSkipScope skip_scope((SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&data);

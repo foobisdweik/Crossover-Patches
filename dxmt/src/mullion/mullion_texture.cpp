@@ -17,6 +17,9 @@
  */
 
 #include "mullion_texture.hpp"
+#include "mullion_format.hpp"
+#include "mullion_heartbeat.hpp"
+#include "mullion_memory.hpp"
 #include "mullion_residency.hpp"
 #include "wsi_platform.hpp"
 #include <atomic>
@@ -55,16 +58,24 @@ TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureV
   );
 }
 
+TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureViewDescriptor descriptor, std::nullptr_t) :
+    gpuResourceID(0),
+    allocation(allocation),
+    key(descriptor, index, allocation->descriptor->miplevelCount()),
+    awaitsMove(true) {}
+
 TextureAllocation::TextureAllocation(
     Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer, const WMTTextureInfo &info,
     unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
 ) :
     descriptor(descriptor),
     mappedMemory(mapped_buffer),
+    formatView(info.usage & WMTTextureUsagePixelFormatView),
     buffer_(std::move(buffer)),
     flags_(flags) {
   auto info_copy = info;
   obj_ = buffer_.newTexture(info_copy, 0, bytes_per_row);
+  kept_ = heartbeat::Keep(buffer_, uint64_t(bytes_per_row) * info.height * info.depth * info.array_length);
 
   gpuResourceID = info_copy.gpu_resource_id;
   machPort = 0;
@@ -78,11 +89,17 @@ TextureAllocation::TextureAllocation(
     Flags<TextureAllocationFlag> flags
 ) :
     descriptor(descriptor),
+    formatView(textureDescriptor.usage & WMTTextureUsagePixelFormatView),
     obj_(std::move(texture)),
     flags_(flags) {
   mappedMemory = nullptr;
   gpuResourceID = textureDescriptor.gpu_resource_id;
   machPort = textureDescriptor.mach_port;
+  // a MiB or more by an estimate of four bytes a texel, for the heartbeat
+  if (!flags.test(TextureAllocationFlag::AllocatedOnHeap) && !textureDescriptor.placement_sparse_page_size)
+    kept_ = heartbeat::Keep(obj_, uint64_t(textureDescriptor.width) * textureDescriptor.height *
+                                      textureDescriptor.depth * textureDescriptor.array_length *
+                                      std::max(1u, uint32_t(textureDescriptor.sample_count)) * 4);
   fenceTrackers.resize(
       flags.test(TextureAllocationFlag::ShaderReadonly) ? 1 : descriptor->arrayLength() * descriptor->miplevelCount()
   );
@@ -90,6 +107,8 @@ TextureAllocation::TextureAllocation(
 
 void
 TextureAllocation::free(){
+  if (kept_)
+    heartbeat::Release(buffer_ ? WMT::Allocation(buffer_) : WMT::Allocation(obj_));
 #ifdef __i386__
   wsi::aligned_free(mappedMemory);
 #endif
@@ -99,6 +118,26 @@ TextureAllocation::free(){
 // D3D12 makes views on any thread ("All methods for creating descriptors are free-threaded", Creating descriptors)
 // while others record with the texture: an allocation's views are added under the texture's lock, its version checked
 // again there, so two threads never add one twice
+// under the texture's lock: the views added since are counted for Texture::view's readers
+void
+TextureAllocation::publishViews() {
+  uint32_t count = cached_view_.size(), published = published_count_.load(std::memory_order_relaxed);
+  if (count == published)
+    return;
+  if (count > published_capacity_) {
+    published_capacity_ = std::max<uint32_t>(8, count * 2);
+    auto array = std::make_unique<TextureView *[]>(published_capacity_);
+    for (uint32_t i = 0; i < published; i++)
+      array[i] = cached_view_[i].ptr();
+    published_views_.store(array.get(), std::memory_order_release);
+    published_arrays_.push_back(std::move(array));
+  }
+  auto array = const_cast<TextureView **>(published_views_.load(std::memory_order_relaxed));
+  for (uint32_t i = published; i < count; i++)
+    array[i] = cached_view_[i].ptr();
+  published_count_.store(count, std::memory_order_release);
+}
+
 void
 Texture::prepareAllocationViews(TextureAllocation *allocation) {
   std::unique_lock<mullion::shared_mutex> lock(mutex_);
@@ -106,10 +145,16 @@ Texture::prepareAllocationViews(TextureAllocation *allocation) {
     allocation->cached_view_.push_back(new TextureView(allocation));
     allocation->version_ = 1;
   }
+  bool deferred = format_view_.load(std::memory_order_acquire) != FormatView::Fixed && !allocation->formatView;
   for (unsigned version = allocation->version_; version < version_; version++) {
-    allocation->cached_view_.push_back(new TextureView(allocation, version, viewDescriptors_[version]));
+    auto &descriptor = viewDescriptors_[version];
+    allocation->cached_view_.push_back(
+        deferred && castsLayout(descriptor.format) ? new TextureView(allocation, version, descriptor, nullptr)
+                                                   : new TextureView(allocation, version, descriptor)
+    );
   }
   allocation->version_ = version_;
+  allocation->publishViews();
 }
 
 // a view's fields, which fill 64 bits between them
@@ -183,10 +228,11 @@ Texture::Texture(
 }
 
 Rc<TextureAllocation>
-Texture::allocate(Flags<TextureAllocationFlag> flags) {
+Texture::allocate(Flags<TextureAllocationFlag> flags, WMTTextureUsage usage) {
   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
   WMTTextureInfo info = info_; // copy
   info.mach_port = 0;
+  info.usage = WMTTextureUsage(info.usage | usage);
   if (flags.test(TextureAllocationFlag::CpuWriteCombined)) {
     options |= WMTResourceOptionCPUCacheModeWriteCombined;
   }
@@ -197,6 +243,8 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
     options |= WMTResourceStorageModeManaged;
   }
   info.options = options;
+  if (!bytes_per_image_ && !flags.test(TextureAllocationFlag::Shared) && memory::Lossy(device_, info))
+    info.usage = WMTTextureUsage(info.usage | WMTTextureUsageLossyCompression);
   if (bytes_per_image_) {
     WMTBufferInfo buffer_info;
     buffer_info.length = bytes_per_image_;
@@ -227,6 +275,8 @@ Texture::allocate(Flags<TextureAllocationFlag> flags, WMT::Heap heap, uint64_t h
     options |= WMTResourceStorageModeManaged;
   }
   info.options = options;
+  if (!bytes_per_image_ && !flags.test(TextureAllocationFlag::Shared) && memory::Lossy(device_, info))
+    info.usage = WMTTextureUsage(info.usage | WMTTextureUsageLossyCompression);
   flags.set(TextureAllocationFlag::AllocatedOnHeap);
   return new TextureAllocation(this, heap.newTexture(info, heap_offset), info, flags);
 }
@@ -270,6 +320,12 @@ Texture::view(TextureViewKey key) {
 
 TextureView &
 Texture::view(TextureViewKey key, TextureAllocation* allocation) {
+  // a view the allocation has is read without the lock (TextureAllocation::publishViews)
+  if (likely(key.index < allocation->published_count_.load(std::memory_order_acquire))) {
+    auto &view = *allocation->published_views_.load(std::memory_order_acquire)[key.index];
+    assert(!view.awaitsMove && "a view in another layout used before its texture moved to Metal's format view");
+    return view;
+  }
   // read under the lock too: adding a view may move the list, though not the views it points to
   std::shared_lock<mullion::shared_mutex> lock(mutex_);
   if (unlikely(allocation->version_ != version_)) {
@@ -277,7 +333,9 @@ Texture::view(TextureViewKey key, TextureAllocation* allocation) {
     prepareAllocationViews(allocation);
     lock.lock();
   }
-  return *allocation->cached_view_[key.index];
+  auto &view = *allocation->cached_view_[key.index];
+  assert(!view.awaitsMove && "a view in another layout used before its texture moved to Metal's format view");
+  return view;
 }
 
 TextureViewKey Texture::checkViewUseArray(TextureViewKey key, bool isArray) {
@@ -341,6 +399,40 @@ TextureViewKey Texture::checkViewUseFormat(TextureViewKey key, WMTPixelFormat fo
   return key;
 }
 
+bool
+Texture::castsLayout(WMTPixelFormat format) const {
+  return Forget_sRGB(WMTPixelFormat(ORIGINAL_FORMAT(format))) !=
+         Forget_sRGB(WMTPixelFormat(ORIGINAL_FORMAT(info_.pixel_format)));
+}
+
+void
+Texture::deferFormatView() {
+  assert(!(info_.usage & WMTTextureUsagePixelFormatView));
+  format_view_.store(FormatView::Deferred, std::memory_order_release);
+}
+
+bool
+Texture::castsWithoutFormatView(WMTPixelFormat format) const {
+  return format_view_.load(std::memory_order_acquire) != FormatView::Fixed && castsLayout(format);
+}
+
+Rc<TextureAllocation>
+Texture::formatViewMove() {
+  if (format_view_.load(std::memory_order_relaxed) != FormatView::Deferred)
+    return {};
+  std::unique_lock<mullion::shared_mutex> lock(mutex_);
+  // the second allocation stays within the working set as the first did (memory::Admit); refused, it is one without a
+  // texture, as when Metal cannot make it
+  WMTTextureInfo info = info_;
+  info.usage = WMTTextureUsage(info.usage | WMTTextureUsagePixelFormatView);
+  if (!memory::Admit(device_, [&] { return device_.heapTextureSizeAndAlign(info).size; }))
+    return new TextureAllocation(this, WMT::Reference<WMT::Texture>(), info, current_->flags());
+  auto moved = allocate(current_->flags(), WMTTextureUsagePixelFormatView);
+  if (moved->texture())
+    format_view_.store(FormatView::Moved, std::memory_order_release);
+  return moved;
+}
+
 Rc<TextureAllocation>
 Texture::rename(Rc<TextureAllocation> &&newAllocation) {
   Rc<TextureAllocation> old = std::move(current_);
@@ -354,6 +446,7 @@ Texture::rename(Rc<TextureAllocation> &&newAllocation, std::vector<TextureViewRe
   for (auto &view : newAllocation->cached_view_)
     retiredViews.push_back(std::move(view));
   newAllocation->cached_view_.clear();
+  newAllocation->published_count_.store(0, std::memory_order_release);
   newAllocation->version_ = 0;
   newAllocation->descriptor = this;
   return rename(std::move(newAllocation));

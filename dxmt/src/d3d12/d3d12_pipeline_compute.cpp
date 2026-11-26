@@ -112,13 +112,13 @@ public:
           auto device = self->device_;
           if (!(self->pso = device->Archived(info, error, [&](auto &info, auto &error) {
                   return device->GetMTLDevice().newComputePipelineState(info, error);
-                })))
+                }, self->library_key)))
             ERR("Failed to create compute PSO of shader ", self->name, ": ", error.description().getUTF8String());
         });
-        DeferredPipeline::Queue(deferred);
+        device_->Defer(deferred, library_key);
       } else if (!(pso = device_->Archived(info, err, [&](auto &info, auto &error) {
                      return metal.newComputePipelineState(info, error);
-                   }))) {
+                   }, library_key))) {
         ERR("Failed to create compute PSO of shader ", name, ": ", err.description().getUTF8String());
         DumpShaders({pDesc->CS});
         return E_FAIL;
@@ -190,6 +190,12 @@ CreateComputePipelineState(
   if (cached)
     pso->cached_shaders = *cached;
   HRESULT hr = pso->Initialize(&desc);
+  // with d3d12.ignoreFailedPipelines, a pipeline that could not be made is one of nothing, whose dispatches are dropped
+  if (FAILED(hr) && hr != E_OUTOFMEMORY && pDevice->ignore_failed_pipelines) {
+    WARN("CreateComputePipelineState: the pipeline could not be made; its dispatches are dropped (d3d12.ignoreFailedPipelines)");
+    pso = Com(new MTLD3D12ComputePipelineStateImpl(pDevice));
+    hr = S_OK;
+  }
   if (FAILED(hr))
     return hr;
   return pso->QueryInterface(riid, ppPipelineState);

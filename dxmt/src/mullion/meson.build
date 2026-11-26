@@ -21,15 +21,19 @@ mullion_src = [
   'mullion_subresource.cpp',
   'mullion_deptrack.cpp',
   'mullion_counter.cpp',
+  'mullion_memory.cpp',
+  'mullion_heartbeat.cpp',
   'mullion_fence.cpp',
   'mullion_keyed_mutex.cpp',
+  'mullion_workarounds.cpp',
+  'mullion_tessellation_templates.cpp',
 ]
 
 mullion_shaders = [
   'mullion_command.metal'
 ]
 
-mullion_shaders_ir = metalir_generator.process(mullion_shaders)
+mullion_shaders_ir = metalir_generator.process(mullion_shaders, extra_args: macos_min)
 
 mullion_shaders_lib = metallib_generator.process(mullion_shaders_ir)
 
@@ -37,7 +41,8 @@ mullion_shaders_header = hexdump_generator.process(mullion_shaders_lib)
 
 mullion_lib = static_library('mullion', mullion_src, mullion_shaders_header, mullion_version,
   dependencies        : [ util_dep, airconv_forward_dep, winemetal_dep ],
-  include_directories : [ mullion_include_path ],
+  # the tessellator's Metal source, built for the host as the host tests build it (mullion_tessellation_templates.cpp)
+  include_directories : [ mullion_include_path, include_directories('../../tests/host/metal', '../airconv/shaders') ],
 )
 
 mullion_dep = declare_dependency(

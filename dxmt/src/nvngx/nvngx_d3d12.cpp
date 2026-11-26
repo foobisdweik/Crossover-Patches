@@ -50,6 +50,11 @@ Start(ID3D12Device *device) {
     return NVNGX_RESULT_INVALID_PARAMETER;
   auto ext = GetExt(list.ptr());
   denoising = ext && ext->SupportsDenoisedUpscale();
+  if (ext) {
+    float min = 0, max = 0;
+    ext->GetTemporalUpscaleScales(&min, &max);
+    SetTemporalScales(min, max);
+  }
   list->Close();
   return NVNGX_RESULT_OK;
 }
@@ -74,7 +79,8 @@ ReadCreate(const ParametersImpl *params, DLSSFeature &dlss) {
   if (NVNGX_FAILED(params->Get(NVNGX_Parameter_Width, &dlss.width)) ||
       NVNGX_FAILED(params->Get(NVNGX_Parameter_Height, &dlss.height)) ||
       NVNGX_FAILED(params->Get(NVNGX_Parameter_OutWidth, &dlss.target_width)) ||
-      NVNGX_FAILED(params->Get(NVNGX_Parameter_OutHeight, &dlss.target_height)))
+      NVNGX_FAILED(params->Get(NVNGX_Parameter_OutHeight, &dlss.target_height)) ||
+      !dlss.width || !dlss.height || !dlss.target_width || !dlss.target_height)
     return NVNGX_RESULT_INVALID_PARAMETER;
   dlss.quality = GetOr(params, NVNGX_Parameter_PerfQualityValue, 0);
   dlss.flag = GetOr(params, NVNGX_Parameter_DLSS_Feature_Create_Flags, 0);
@@ -201,9 +207,12 @@ NVSDK_NGX_D3D12_CreateFeature(
     ID3D12GraphicsCommandList *list, unsigned int feature, NVNGXParameter *params, unsigned int **out_handle
 ) {
   Logger::debug("NGX: NVSDK_NGX_D3D12_CreateFeature");
+  if (!out_handle)
+    return NVNGX_RESULT_INVALID_PARAMETER;
+  *out_handle = nullptr;
   auto parameters = static_cast<ParametersImpl *>(params);
   auto ext = GetExt(list);
-  if (!ext || !out_handle)
+  if (!ext || !params)
     return NVNGX_RESULT_INVALID_PARAMETER;
   if (feature == NVNGX_FEATURE_SUPERSAMPLING) {
     if (!ext->SupportsTemporalUpscale())
@@ -258,6 +267,10 @@ NVSDK_NGX_D3D12_EvaluateFeature(
   Logger::debug("NGX: NVSDK_NGX_D3D12_EvaluateFeature");
   auto parameters = static_cast<ParametersImpl *>(params);
   auto ext = GetExt(list);
+  if (!params) {
+    ERR("NVSDK_NGX_D3D12_EvaluateFeature: no parameters");
+    return NVNGX_RESULT_INVALID_PARAMETER;
+  }
   if (!ext || !handle) {
     ERR("NVSDK_NGX_D3D12_EvaluateFeature: ", !ext ? "a command list without Mullion's extension" : "no feature");
     return NVNGX_RESULT_INVALID_PARAMETER;
@@ -279,6 +292,17 @@ NVSDK_NGX_D3D12_EvaluateFeature(
     }
     desc.InputContentWidth = GetOr(parameters, NVNGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, 0u);
     desc.InputContentHeight = GetOr(parameters, NVNGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 0u);
+    // where each input's content starts in its texture, the motion vectors' in their own pixels
+    desc.ColorOffsetX = GetOr(parameters, NVNGX_Parameter_DLSS_Input_Color_Subrect_Base_X, 0u);
+    desc.ColorOffsetY = GetOr(parameters, NVNGX_Parameter_DLSS_Input_Color_Subrect_Base_Y, 0u);
+    desc.DepthOffsetX = GetOr(parameters, NVNGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, 0u);
+    desc.DepthOffsetY = GetOr(parameters, NVNGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y, 0u);
+    desc.MotionVectorOffsetX = GetOr(parameters, NVNGX_Parameter_DLSS_Input_MV_Subrect_Base_X, 0u);
+    desc.MotionVectorOffsetY = GetOr(parameters, NVNGX_Parameter_DLSS_Input_MV_Subrect_Base_Y, 0u);
+    // DLSS's mask of how much each pixel takes of its current color is MetalFX's reactive mask
+    desc.ReactiveMask = GetResource(parameters, NVNGX_Parameter_DLSS_Input_Bias_Current_Color_Mask);
+    desc.ReactiveMaskOffsetX = GetOr(parameters, NVNGX_Parameter_DLSS_Input_Bias_Current_Color_Subrect_Base_X, 0u);
+    desc.ReactiveMaskOffsetY = GetOr(parameters, NVNGX_Parameter_DLSS_Input_Bias_Current_Color_Subrect_Base_Y, 0u);
     desc.DepthReversed = bool(dlss->flag & NVNGX_DLSS_FLAG_DEPTH_INVERTED);
     desc.AutoExposure = bool(dlss->flag & NVNGX_DLSS_FLAG_AUTO_EXPOSURE);
     desc.MotionVectorInDisplayRes = !bool(dlss->flag & NVNGX_DLSS_FLAG_MV_LOWRES);

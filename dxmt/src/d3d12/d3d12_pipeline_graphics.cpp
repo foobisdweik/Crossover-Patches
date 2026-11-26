@@ -577,7 +577,7 @@ CompileFunction(
   };
   if (auto function = made())
     return function;
-  auto load = [&](WMT::Reference<WMT::DispatchData> data, WMT::Reference<WMT::Error> &error) {
+  auto load = [&](const WMT::Reference<WMT::DispatchData> &data, WMT::Reference<WMT::Error> &error) {
     auto library = device->GetMTLDevice().newLibrary(data, error);
     auto function = library ? library.newFunction(name) : WMT::Reference<WMT::Function>{};
     return function ? share(function, data) : function;
@@ -680,7 +680,7 @@ protected:
   // the pixel shader made again when first needed: counting pipeline statistics, with its depth and stencil tests
   // after it (an occlusion query and the depth bounds test of a GPU without one), of coarse pixels (variable rate
   // shading), blending only the targets a pass binds, as Metal refuses a pipeline whose shader reads a target it has
-  // no format for, or with the depth it outputs for a pass that has depth (`depth`) and without it for one that has
+  // no format for, with the depth it outputs for a pass that has depth (`depth`) and without it for one that has
   // none (`bare`)
   std::function<WMT::Reference<WMT::Function>(
       bool statistics, bool late, bool coarse, uint32_t blends, bool depth, bool bare
@@ -700,7 +700,7 @@ protected:
   MetalPipeline(const WMTMeshRenderPipelineInfo &info, WMT::Reference<WMT::Error> &error) {
     return device_->Archived(info, error, [&](auto &info, auto &error) {
       return device_->GetMTLDevice().newRenderPipelineState(info, error);
-    });
+    }, library_key);
   }
 
   // the Metal pipeline of `info`: on Metal 4, specialized from the device's flexible pipeline of the rest of its state
@@ -717,7 +717,7 @@ protected:
     if (!flexible.enabled)
       return device_->Archived(info, error, [&](auto &info, auto &error) {
         return device_->GetMTLDevice().newRenderPipelineState(info, error);
-      });
+      }, library_key);
     Sha1HashState fixed, colors;
     auto hash = [](Sha1HashState &h, const auto &...values) { (h.update(values), ...); };
     for (auto &[format, rgb, alpha, src_rgb, dst_rgb, src_alpha, dst_alpha, mask, blending] : info.colors)
@@ -794,7 +794,8 @@ protected:
   // topologies with adjacency a draw may bring: Metal has none, D3D12_PRIMITIVE_TOPOLOGY_TYPE does not tell them
   // from the others, and only a mesh stage can leave the adjacent vertices out (D3D11.3 8.15)
   struct GeometryInputs {
-    std::string vs, gs;                      // bytecode
+    // bytecode, the geometry shader's null for none (KeepShader)
+    std::shared_ptr<const std::string> vs, gs;
     // private, as every reference a pipeline keeps to its root signature: on Windows the signature's count is the
     // same after the pipeline is made (vkd3d-proton, test_create_graphics_pipeline_state)
     Com<MTLD3D12RootSignature, false> root_signature;
@@ -818,6 +819,11 @@ protected:
     uint32_t flat_inputs, noperspective_inputs;
   };
   std::shared_ptr<GeometryInputs> topology_inputs_;
+  // kept bytecode as Direct3D 12 describes it, none for none
+  static D3D12_SHADER_BYTECODE
+  Bytecode(const std::shared_ptr<const std::string> &kept) {
+    return kept ? D3D12_SHADER_BYTECODE{kept->data(), kept->size()} : D3D12_SHADER_BYTECODE{};
+  }
   // whether a pipeline's geometry shader can count pipeline statistics
   bool statistics_geometry_ = false;
   mullion::mutex topology_mutex_;
@@ -862,8 +868,8 @@ protected:
     pso_gs.clip_distance_varyings = in.clip_distance_varyings;
     pso_gs.cull_distance_varyings = in.cull_distance_varyings && pso_gs.pass_through;
     pso_gs.quad_lines = in.quad_lines && pass_through && !counting;
-    pso_gs.conservative = in.conservative && !counting && (!in.gs.empty() || pass_through);
-    pso_gs.conservative_hull = pso_gs.conservative && in.conservative_hull && in.gs.empty();
+    pso_gs.conservative = in.conservative && !counting && (in.gs || pass_through);
+    pso_gs.conservative_hull = pso_gs.conservative && in.conservative_hull && !in.gs;
     pso_gs.conservative_inner = in.conservative_inner;
     pso_gs.barycentrics = in.barycentrics && (pso_gs.quad_lines || pso_gs.conservative);
     pso_gs.flat_inputs = in.flat_inputs;
@@ -883,7 +889,7 @@ protected:
       SM50_SHADER_PSO_GEOMETRY_SHADER_DATA &pso_gs, HRESULT &status
   ) {
     SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
-    D3D12_SHADER_BYTECODE VS{in.vs.data(), in.vs.size()};
+    auto VS = Bytecode(in.vs);
     return CompileFunction(
         device_, this, in.root_signature.ptr(), std::array{VS, GS},
         RootSignature(rootsig, in.root_signature.ptr(), &pso_gs), "gs_main",
@@ -910,7 +916,7 @@ protected:
     auto &in = *inputs;
     WMT::Reference<WMT::RenderPipelineState> variant;
     WMT::Reference<WMT::Error> err;
-    D3D12_SHADER_BYTECODE VS{in.vs.data(), in.vs.size()};
+    auto VS = Bytecode(in.vs);
     SM50_SHADER_STREAM_OUTPUT_DATA so;
     auto pso_gs = GeometryArguments(in, so, strip, counting, primitive, pass_through, false, single);
     pso_gs.mesh_only = mesh_only;
@@ -944,7 +950,7 @@ protected:
         statistics_geometry_ = true;
       statistics = [this, inputs, strip, primitive, pass_through, single] {
         auto &in = *inputs;
-        D3D12_SHADER_BYTECODE VS{in.vs.data(), in.vs.size()}, GS{in.gs.data(), in.gs.size()};
+        auto VS = Bytecode(in.vs), GS = Bytecode(in.gs);
         SM50Shader shader_vs, shader_gs;
         SM50_SHADER_STREAM_OUTPUT_DATA so;
         auto pso_gs = GeometryArguments(in, so, strip, false, primitive, pass_through, true, single);
@@ -961,7 +967,7 @@ protected:
     info.payload_memory_length = mesh_only ? 0
                                  : !counting && SM50StreamOutputDirect(single, !!GS.pShaderBytecode, pass_through)
                                      ? SM50_STREAM_OUTPUT_DIRECT_PAYLOAD_SIZE
-                                     : SM50_GEOMETRY_PAYLOAD_SIZE;
+                                     : SM50GeometryPayloadSize(vertex_registers);
     // `later`: Metal's compile of it into `*target` on a compile thread (DeferredPipeline), as a plain pipeline's.
     // its functions are made here, where what is wrong with the shaders shows, and go with it
     if (later) {
@@ -1143,7 +1149,7 @@ public:
       auto start = device_->NamesPasses() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
       auto &in = *topology_inputs_;
       HRESULT hr;
-      auto GS = in.gs.empty() ? D3D12_SHADER_BYTECODE{} : D3D12_SHADER_BYTECODE{in.gs.data(), in.gs.size()};
+      auto GS = Bytecode(in.gs);
       variant = GeometryVariant(
           topology_inputs_, shader_vs, shader_gs, GS, strip, counting, in.primitive, in.pass_through, hr,
           strip ? so_single_strip : so_single
@@ -1643,6 +1649,11 @@ public:
     // on alone read none (mesh_only below runs the vertex shader there too)
     mesh_reads_root_arguments = mesh_shader || tessellation || pDesc->GS.pShaderBytecode;
     mesh_instances = bool(pDesc->GS.pShaderBytecode) ? gs_instances : pass_through;
+    // as the geometry stage's arguments have them (GeometryArguments): its invocations share mesh threadgroups where
+    // the pipeline rasterizes what it emits as it is
+    gs_mesh_invocations = bool(pDesc->GS.pShaderBytecode) && !tessellation
+                              ? SM50GeometryMeshInvocations(ref_gs.GeometryShader.MeshInvocations, conservative, stream_output)
+                              : 1;
     adjacency = plain && (pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE ||
                           pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     patches = plain && stream_output && pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
@@ -1773,11 +1784,11 @@ public:
       if (!(ps_func = function(shader_ps, pDesc->PS, root_signature(rootsig, &data_ps), ps_name.c_str())))
         return FAIL(E_INVALIDARG);
       pixel_shader_ =
-          [this, code = std::string((const char *)pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength),
+          [this, code = device_->KeepShader(pDesc->PS),
            signature = Com<MTLD3D12RootSignature, false>(static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)),
            data_ps, common,
            ps_name](bool statistics, bool late, bool coarse, uint32_t blends, bool depth, bool bare) mutable {
-            D3D12_SHADER_BYTECODE bytecode{code.data(), code.size()};
+            D3D12_SHADER_BYTECODE bytecode{code->data(), code->size()};
             SM50Shader shader;
             auto data = data_ps;
             data.pipeline_statistics = statistics;
@@ -1821,9 +1832,9 @@ public:
 
     auto geometry_inputs = [&] {
       auto in = std::make_shared<GeometryInputs>();
-      in->vs.assign((const char *)pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength);
+      in->vs = device_->KeepShader(pDesc->VS);
       if (pDesc->GS.pShaderBytecode)
-        in->gs.assign((const char *)pDesc->GS.pShaderBytecode, pDesc->GS.BytecodeLength);
+        in->gs = device_->KeepShader(pDesc->GS);
       in->root_signature = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature);
       in->elements = elements;
       in->ia_layout = data_ia_layout;
@@ -1898,7 +1909,7 @@ public:
           else
             self->mesh_grid_limit = self->pso.maxTotalThreadgroupsPerMeshGrid();
         });
-        DeferredPipeline::Queue(deferred);
+        device_->Defer(deferred, library_key);
       } else if (!(pso = CreatePipeline(mesh_info, err))) {
         ERR("Failed to create mesh shader PSO of shaders ", name, ": ", err.description().getUTF8String());
         DumpShaders({AS, MS, pDesc->PS});
@@ -1961,7 +1972,7 @@ public:
           for (auto &job : jobs)
             job();
         });
-        DeferredPipeline::Queue(deferred);
+        device_->Defer(deferred, library_key);
       }
     } else if (!tessellation) {
       data_ia_layout.next = &clip_data;
@@ -1981,7 +1992,7 @@ public:
           if (!(self->pso = self->CreatePipeline(info, error)))
             ERR("Failed to create PSO of shaders ", self->name, ": ", error.description().getUTF8String());
         });
-        DeferredPipeline::Queue(deferred);
+        device_->Defer(deferred, library_key);
       } else if (!(pso = CreatePipeline(info, err))) {
         ERR("Failed to create PSO of shaders ", name, ": ", err.description().getUTF8String());
         DumpShaders({pDesc->VS, pDesc->PS});
@@ -2014,6 +2025,8 @@ public:
       auto domain = microsoft::D3D11_SB_TESSELLATOR_DOMAIN(ref_hs.Tessellator.Domain);
       auto factor = dxbc::get_final_factor(ref_hs.Tessellator.MaxFactor, partitioning, pso_tess.max_potential_tess_factor).second;
       bool geometry = bool(pDesc->GS.pShaderBytecode);
+      // the tessellation templates its draws read, made now rather than at the first draw
+      device_->GetTessellationTemplates();
       tessellation_parts = dxbc::tessellation_grids(
                                dxbc::get_max_potential_workload_count(factor, domain, partitioning) * (32 / threads_per_patch),
                                geometry ? dxbc::get_max_workload_vertices(factor, domain)
@@ -2064,15 +2077,20 @@ public:
       if (!vshs_func)
         return FAIL(E_INVALIDARG);
       mesh_info.object_function = vshs_func.handle;
+      // every tessellated draw takes the mesh pipeline: its object stage runs the vertex and hull shaders, its mesh
+      // stage tessellates and runs the domain shader
+      auto make = [self = this, mesh_info](WMT::Reference<WMT::Error> &error) mutable {
+        return bool(self->pso = self->CreatePipeline(mesh_info, error));
+      };
       if (DeferredPipeline::Enabled()) {
-        // Metal's compile of it on a compile thread, with its functions, as a plain pipeline's above
-        deferred = std::make_shared<DeferredPipeline>([self = this, mesh_info, vshs_func, ds_func, ps_func]() {
+        // Metal's compiles on a compile thread, with their functions, as a plain pipeline's above
+        deferred = std::make_shared<DeferredPipeline>([self = this, make]() mutable {
           WMT::Reference<WMT::Error> error;
-          if (!(self->pso = self->CreatePipeline(mesh_info, error)))
+          if (!make(error))
             ERR("Failed to create tessellation PSO of shaders ", self->name, ": ", error.description().getUTF8String());
         });
-        DeferredPipeline::Queue(deferred);
-      } else if (!(pso = CreatePipeline(mesh_info, err))) {
+        device_->Defer(deferred, library_key);
+      } else if (!make(err)) {
         ERR("Failed to create tessellation PSO of shaders ", name, ": ", err.description().getUTF8String());
         DumpShaders({pDesc->VS, pDesc->HS, pDesc->DS, pDesc->GS, pDesc->PS});
         return E_FAIL;
@@ -2299,6 +2317,14 @@ CreateGraphicsPipelineState(
   // depth attachment for each range, and what it drops is shading an application culls, not what it draws
   pso->depth_bounds_emulated = depth_bounds && !pso->depth_bounds && pDevice->emulate_depth_bounds;
   HRESULT hr = pso->Initialize(&desc, AS, MS, depth_stencil2);
+  // a pipeline that could not be made is, with d3d12.ignoreFailedPipelines, one of nothing: its Metal pipeline is
+  // null, so its draws are dropped. what runs out of memory still fails, as a cached blob of another build did above
+  if (FAILED(hr) && hr != E_OUTOFMEMORY && pDevice->ignore_failed_pipelines) {
+    WARN("CreateGraphicsPipelineState: the pipeline could not be made; its draws are dropped (d3d12.ignoreFailedPipelines)");
+    pso = Com(new MTLD3D12GraphicsPipelineStateImpl(pDevice));
+    pso->failed = true;
+    hr = S_OK;
+  }
   if (FAILED(hr))
     return hr;
   return pso->QueryInterface(riid, ppPipelineState);
@@ -2323,15 +2349,8 @@ Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStre
   auto &graphics = owned->desc_graphics;
   for (auto code : {&cs.CS, &graphics.VS, &graphics.PS, &graphics.DS, &graphics.HS, &graphics.GS, &owned->desc_as,
                     &owned->desc_ms})
-    if (code->pShaderBytecode) {
-      auto key = ShaderDigest(code->pShaderBytecode, code->BytecodeLength);
-      std::lock_guard<mullion::mutex> lock(device->lean_shaders.mutex);
-      auto &kept = device->lean_shaders.bytes[key];
-      auto shader = kept.lock();
-      if (!shader)
-        kept = shader = std::make_shared<const std::string>((const char *)code->pShaderBytecode, code->BytecodeLength);
-      code->pShaderBytecode = owned->shaders.emplace_back(std::move(shader))->data();
-    }
+    if (code->pShaderBytecode)
+      code->pShaderBytecode = owned->shaders.emplace_back(device->KeepShader(*code))->data();
   cs.CachedPSO = graphics.CachedPSO = {};
   owned->signature = static_cast<MTLD3D12RootSignature *>(cs.pRootSignature ? cs.pRootSignature : graphics.pRootSignature);
   auto &so = graphics.StreamOutput;
@@ -2348,6 +2367,17 @@ Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStre
     element.SemanticName = keep(element.SemanticName, strlen(element.SemanticName) + 1);
   layout.pInputElementDescs = owned->elements.data();
   pso.lean = owned;
+}
+
+std::shared_ptr<const std::string>
+MTLD3D12Device::KeepShader(D3D12_SHADER_BYTECODE code) {
+  auto key = ShaderDigest(code.pShaderBytecode, code.BytecodeLength);
+  std::lock_guard<mullion::mutex> lock(kept_shaders.mutex);
+  auto &kept = kept_shaders.bytes[key];
+  auto shader = kept.lock();
+  if (!shader)
+    kept = shader = std::make_shared<const std::string>((const char *)code.pShaderBytecode, code.BytecodeLength);
+  return shader;
 }
 
 ID3D12PipelineState *

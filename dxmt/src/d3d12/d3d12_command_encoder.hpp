@@ -20,6 +20,8 @@
 
 #include "mullion_texture.hpp"
 #include "mullion_scaler.hpp"
+#include "mullion_command_constants.hpp"
+#include <algorithm>
 #include <cstdint>
 
 namespace mullion {
@@ -74,6 +76,10 @@ struct EncoderData {
   // the commands recorded in a pass of draws, copies or dispatches, counted as they are recorded: what encoding it
   // costs (MTLD3D12CommandQueue's Commands)
   uint32_t commands = 0;
+  // an Ordered render pass whose vertex stages need nothing the group of passes just before it wrote: only its
+  // fragments wait for that group, and its vertices for the one before ("a GPU can run the vertex stage of a pass
+  // while the fragment stage waits until another pass updates a fence", MTLFence)
+  bool late = false;
 };
 
 struct RenderEncoderColorAttachmentData {
@@ -208,7 +214,7 @@ struct PredicateEncoderData : EncoderData {
 struct UpscaleEncoderData : EncoderData {
   Rc<TemporalScaler> temporal;
   Rc<DenoisedScaler> denoised;
-  WMT::Texture color, output, depth, motion, exposure;
+  WMT::Texture color, output, depth, motion, exposure, reactive;
   WMTFXTemporalScalerProps props;
   WMTFXDenoisedScaleArgs denoise;
 };

@@ -29,8 +29,17 @@ from pathlib import Path
 
 # what a test's last word and exit status make of it (tests/*/..._test.hpp)
 RESULTS = {"passed": 0, "skipped": 77}
-# a runner that is told to end ends as one that is interrupted: through its finally clauses
-signal.signal(signal.SIGTERM, lambda *_: sys.exit("ended"))
+# a runner that is told to end ends as one that is interrupted: through its finally clauses. its threads start no
+# more tests and stop waiting for the machine's lock, or the process would wait for them (alone)
+ENDING = threading.Event()
+
+
+def end(*_):
+    ENDING.set()
+    sys.exit("ended")
+
+
+signal.signal(signal.SIGTERM, end)
 # how long a test waits for a machine short of memory before the run gives up
 PATIENCE = 1800
 # how long the machine's lock is left free for a job that waits for it
@@ -126,7 +135,9 @@ def clone(wine, to):
     Wine run Windows programs only with the 4KB-page entitlement, which a Wine one builds and signs ad hoc cannot have,
     and honours that entitlement only in the app bundle whose provisioning profile grants it: the copy is of the whole
     outermost bundle the Wine is in (or of the Wine alone outside one), its binaries kept as they are, with their
-    signatures and entitlements (ditto), so a Wine of another product runs the tests without the runner changing it"""
+    signatures and entitlements, so a Wine of another product runs the tests without the runner changing it. the copy
+    is made with cp -Rp, not ditto: ditto gives a directory its mode before filling it, so it cannot copy a bundle
+    installed read-only (a signed Wine's app bundle), and the copy is then made writable for the install"""
     source = wine.resolve()
     bundle = next((parent for parent in reversed(source.parents) if parent.suffix == ".app"), None)
     root = bundle or source
@@ -135,9 +146,12 @@ def clone(wine, to):
     key = f"{source}\n{(source / 'bin' / 'wine').resolve().stat().st_mtime_ns}\n"
     if not (stamp.exists() and stamp.read_text() == key):
         if to.exists():
+            subprocess.run(["chmod", "-R", "u+w", str(to)], check=True)
             shutil.rmtree(to)
         to.mkdir(parents=True)
-        subprocess.run(["ditto", str(root), str(copy)], check=True)
+        # the root's contents: outside a bundle the copy is the directory just made, which cp would put it in
+        subprocess.run(["cp", "-Rp", f"{root}/.", str(copy)], check=True)
+        subprocess.run(["chmod", "-R", "u+w", str(copy)], check=True)
         stamp.write_text(key)
     return copy / source.relative_to(bundle) if bundle else copy
 
@@ -149,6 +163,9 @@ def clone(wine, to):
 FAULTS = ("Device error", "failed assertion", "Invalid Metal usage", "message sent to deallocated instance")
 # Metal's API and shader validation, with the shader's reports on stderr, in the test's log (metalvalidation(1))
 VALIDATION = {"MTL_DEBUG_LAYER": "1", "MTL_SHADER_VALIDATION": "1", "MTL_SHADER_VALIDATION_REPORT_TO_STDERR": "1"}
+# --validate-shaders: shader validation alone, a fraction of the API validation's cost, for the tests of one shader
+# path; MULLION_SHADER_LOG puts what the GPU logs in the test's log as well (src/winemetal/unix/winemetal_unix.c)
+SHADER_VALIDATION = {"MTL_SHADER_VALIDATION": "1", "MTL_SHADER_VALIDATION_REPORT_TO_STDERR": "1", "MULLION_SHADER_LOG": "1"}
 
 
 def waiting(markers):
@@ -176,9 +193,13 @@ def alone():
     # MULLION_TEST_URGENT marks a run that others let go first, for as long as it lives: a check of one change
     # waits for one test of a long run, not for its turns
     urgent = lock and os.environ.get("MULLION_TEST_URGENT")
+    if ENDING.is_set():
+        sys.exit("ended")
     with HOLDERS:
         # a waiter, which says so in the lock's .waiting directory, gets the lock once the tests that hold it end
         while lock and HOLDERS.count and not urgent and waiting(lock + ".waiting"):
+            if ENDING.is_set():
+                sys.exit("ended")
             HOLDERS.wait(1)
         if urgent and not hasattr(alone, "marker"):
             alone.marker = Path(lock + ".urgent", str(os.getpid()))
@@ -204,6 +225,9 @@ def alone():
                             os.kill(int(Path(lock, "pid").read_text()), 0)
                         except (ProcessLookupError, FileNotFoundError, ValueError):
                             shutil.rmtree(lock, ignore_errors=True)
+            if ENDING.is_set():
+                asking.unlink(missing_ok=True)
+                sys.exit("ended")
             time.sleep(5)
         HOLDERS.count += 1
     try:
@@ -445,7 +469,9 @@ def arguments(parser):
                         help="a meson build directory; with several, the first that has a library or the tests gives them")
     parser.add_argument("--wine", required=True, type=Path, help="a Wine's installation: the directory with bin/wine")
     parser.add_argument("--prefix", type=Path, help="the Wine prefix of the tests (made if missing); default: tests-prefix in the first build")
+    # a flag, not an option with a value: the test names may follow it (CONTRIBUTING.md, faults.py, mutate.py)
     parser.add_argument("--validate", action="store_true", help="run under Metal's API and shader validation")
+    parser.add_argument("--validate-shaders", action="store_true", help="run under Metal's shader validation alone")
     parser.add_argument("--no-install", action="store_true", help="leave the Wine's libraries as they are")
     parser.add_argument("--clone", nargs="?", const=True, type=Path,
                         help="run in a copy of the Wine, made in this directory (default: tests-wine in the first build) "
@@ -478,15 +504,24 @@ def install_compilers(source, wine, prefix, replace):
     """Microsoft's compilers found under source (and DXC's dxil.dll) into the prefix's system directories, each by its
     machine: those the Wine runs natively, 64-bit in system32 and i386 in syswow64. without replace only what the
     prefix lacks"""
-    native = "aarch64" if (wine / "lib" / "wine" / "aarch64-windows").is_dir() else "x86_64"
+    windows = prefix / "drive_c" / "windows"
+    ntdll = windows / "system32" / "ntdll.dll"
+    native = machine(ntdll) if ntdll.is_file() else (
+        "aarch64" if (wine / "lib" / "wine" / "aarch64-windows").is_dir() else "x86_64")
+    kinds = {native}
+    if (windows / "syswow64").is_dir():
+        kinds.add("i386")
     for path in sorted(source.rglob("*.dll")):
         name = path.name.lower()
-        kind = machine(path)
-        if name not in (*COMPILERS, "dxil.dll") or kind not in (native, "i386"):
+        if name not in (*COMPILERS, "dxil.dll"):
             continue
-        if replace or (COMPILERS.get(name) and name not in compilers(prefix, kind)) or (
-                name == "dxil.dll" and "dxcompiler.dll" not in compilers(prefix, kind)):
-            shutil.copy2(path, system(prefix, kind) / name)
+        kind = machine(path)
+        if not kind or kind not in kinds:
+            continue
+        target = system(prefix, kind) / name
+        if replace or not target.is_file() or machine(target) != kind or builtin(target):
+            shutil.copy2(path, target)
+
 
 
 @functools.cache
@@ -588,8 +623,8 @@ def environment(args):
     overrides = [f"{','.join(native)}=n"] if native else []
     overrides += ["d3dcompiler_47=n,b"] + ([f"{','.join(own)}=b"] if own else []) + ["mscoree,mshtml,winedbg.exe=d"]
     base["WINEDLLOVERRIDES"] = ";".join(overrides)
-    if args.validate:
-        base.update(VALIDATION)
+    if args.validate or args.validate_shaders:
+        base.update(VALIDATION if args.validate else SHADER_VALIDATION)
     binary = wine / "bin" / "wine"
     # a Wine macOS will not run runs no test of Windows: the host's own tests still run
     try:
@@ -789,7 +824,7 @@ def own(args, tests, builds, binary, base):
     print(f"\n{counts['passed']} passed, {counts['failed']} failed, {counts['skipped']} skipped; logs in {logs}")
 
     chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
-    default = KNOWN_VALIDATED if getattr(args, "validate", False) else KNOWN
+    default = KNOWN_VALIDATED if getattr(args, "validate", False) or getattr(args, "validate_shaders", False) else KNOWN
     path = getattr(args, "known", None) or default
     if path != default and not path.exists():
         sys.exit(f"no such file: {path}")

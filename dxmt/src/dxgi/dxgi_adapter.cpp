@@ -1,4 +1,5 @@
 #include <atomic>
+#include "mullion_memory.hpp"
 #include <algorithm>
 #include <bit>
 #include <limits>
@@ -102,14 +103,23 @@ public:
       }
     }
 
+    // and a device of the vendor's, which applications look up in their tables
+    // of PC GPUs, where a device ID of 0 is in none: NVIDIA's RTX 4080, the GPU
+    // the NGX core's instructions name (src/nvngx/signing/README.md), and the
+    // other vendors' of its class, AMD's RX 7900 XTX and Intel's Arc A770.
+    // Apple's GPUs have no PCI device ID
     if (options_.customDeviceId >= 0) {
       desc_.DeviceId = options_.customDeviceId;
     } else {
-      desc_.DeviceId = 0;
+      desc_.DeviceId = desc_.VendorId == 0x10DE   ? 0x2704
+                       : desc_.VendorId == 0x1002 ? 0x744C
+                       : desc_.VendorId == 0x8086 ? 0x56A0
+                                                  : 0;
     }
 
-    desc_.SubSysId = 0;
-    desc_.Revision = 0;
+    desc_.SubSysId =
+        options_.customSubSysId >= 0 ? UINT(options_.customSubSysId) : 0;
+    desc_.Revision = options_.customRevision >= 0 ? options_.customRevision : 0;
     // as much of it as a SIZE_T holds, which in a 32-bit process is less than there is
     desc_.DedicatedVideoMemory = std::min<uint64_t>(memory_, std::numeric_limits<SIZE_T>::max());
     desc_.DedicatedSystemMemory = 0;
@@ -290,7 +300,11 @@ public:
     // half of a group be reserved. the usage is asked of Metal at each call, since it is "current" (DXGI,
     // DXGI_QUERY_VIDEO_MEMORY_INFO): an application reads it right after it allocates
     bool local = MemorySegmentGroup == DXGI_MEMORY_SEGMENT_GROUP_LOCAL;
-    pVideoMemoryInfo->Budget = local ? memory_ : 0;
+    // the budget follows macOS's memory (mullion_memory.hpp, Budget): at most 95% of the working set, so a game that
+    // fills it leaves macOS its share of unified memory (and macOS 26 its kernel: workaround memory_limit), and less
+    // under memory pressure
+    // and never more than dxgi.maxDeviceMemory, where it is set
+    pVideoMemoryInfo->Budget = local ? std::min(memory::Budget(device_), memory_) : 0;
     pVideoMemoryInfo->CurrentUsage = local ? device_.currentAllocatedSize() : 0;
     pVideoMemoryInfo->AvailableForReservation = pVideoMemoryInfo->Budget / 2;
     // MULLION_TRACE_MEMORY=heavy: every query; a game polls it each frame
@@ -315,19 +329,19 @@ public:
     return S_OK;
   }
 
-  // the budget is the device's, which does not change: the event is set once, as Windows sets it on registration
+  // the event is set on registration, as Windows sets it, and again each time the budget changes with macOS's memory
+  // (mullion_memory.hpp, Budget)
   HRESULT STDMETHODCALLTYPE RegisterVideoMemoryBudgetChangeNotificationEvent(
       HANDLE event, DWORD *cookie) override {
     if (!event || !cookie)
       return FAIL(DXGI_ERROR_INVALID_CALL);
-    SetEvent(event);
-    *cookie = ++event_cookie_;
+    *cookie = memory::RegisterBudgetEvent(device_, event);
     return S_OK;
   }
 
   void STDMETHODCALLTYPE
   UnregisterVideoMemoryBudgetChangeNotification(DWORD cookie) override {
-    // no op
+    memory::UnregisterBudgetEvent(cookie);
   }
 
   WMT::Device STDMETHODCALLTYPE GetMTLDevice() final { return device_; }
