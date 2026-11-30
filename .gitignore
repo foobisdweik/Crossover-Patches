@@ -36,5 +36,9 @@ tools/profile/bin/
 /reference/
 /data/
 /.claude/
-dxmt/install-mm/
+dxmt/install-*/
 dxmt/.cache/
+
+# Shader disassembler build (holds Microsoft d3dcompiler_47.dll)
+tools/shader-disasm/build/
+tools/shader-compile/build/

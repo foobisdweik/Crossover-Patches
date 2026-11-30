@@ -3763,6 +3763,8 @@ static int swap_vtable_slots(void **vtable, const int *slots, void *const *hooks
   return 1;
 }
 
+#include "renohdr.c"
+
 /* The frame log needs the end of each frame, which is IDXGISwapChain::Present.
  * The exe imports CreateDXGIFactory and CreateDXGIFactory1 from dxgi.dll, so
  * those exports are hooked like the d3d11 ones. The factory's CreateSwapChain
@@ -3780,7 +3782,9 @@ static present_fn orig_present;
 static volatile LONG factory_hooked, present_hooked;
 
 static HRESULT WINAPI hook_present(void *swapchain, UINT sync_interval, UINT flags) {
-  frame_present();
+  renohdr_present((IDXGISwapChain *)swapchain);
+  if (shader_dir[0]) /* the frame log writes into the shader folder */
+    frame_present();
   waits_present();
   gpu_pass_present();
   prepass_present();
@@ -3795,10 +3799,12 @@ static void hook_swapchain(void *swapchain) {
   void *hooks[1] = {hook_present}, *originals[1];
   if (swap_vtable_slots(*(void ***)swapchain, slots, hooks, originals, 1, names))
     orig_present = (present_fn)originals[0];
+  renohdr_hook_swapchain(*(void ***)swapchain);
 }
 
 static HRESULT WINAPI hook_create_swapchain(void *factory, void *device, DXGI_SWAP_CHAIN_DESC *desc,
                                             void **swapchain) {
+  renohdr_swapchain_desc(desc);
   HRESULT hr = orig_create_swapchain(factory, device, desc, swapchain);
   if (SUCCEEDED(hr) && swapchain)
     hook_swapchain(*swapchain);
@@ -3925,8 +3931,11 @@ static HRESULT WINAPI hook_create_device(void *adapter, int driver_type, HMODULE
                                          void *level, void **context) {
   HRESULT hr = orig_create_device(adapter, driver_type, software, flags, levels, level_count, sdk_version,
                                   device, level, context);
-  if (SUCCEEDED(hr) && device && *device)
-    install_device_shader_hooks(*device);
+  if (SUCCEEDED(hr) && device && *device) {
+    renohdr_device(*device);
+    if (shader_dir[0])
+      install_device_shader_hooks(*device);
+  }
   return hr;
 }
 
@@ -3936,8 +3945,15 @@ static HRESULT WINAPI hook_create_device_swapchain(void *adapter, int driver_typ
                                                    void **device, void *level, void **context) {
   HRESULT hr = orig_create_device_swapchain(adapter, driver_type, software, flags, levels, level_count,
                                             sdk_version, desc, swapchain, device, level, context);
-  if (SUCCEEDED(hr) && device && *device)
-    install_device_shader_hooks(*device);
+  /* This path makes the swap chain itself, so the format change of
+   * renohdr_swapchain_desc never applies; log it so a test shows why. */
+  if (cfg_renohdr)
+    log_msg("renohdr: the game used D3D11CreateDeviceAndSwapChain; the back buffer stays as the game made it");
+  if (SUCCEEDED(hr) && device && *device) {
+    renohdr_device(*device);
+    if (shader_dir[0])
+      install_device_shader_hooks(*device);
+  }
   if (SUCCEEDED(hr) && swapchain)
     hook_swapchain(*swapchain);
   return hr;
@@ -5115,9 +5131,11 @@ static void setup(void) {
   char dir[MAX_PATH];
   DWORD dir_len = cfg_str("SC6VRR_SHADER_DIR", dir, sizeof(dir));
   cfg_skip_gs_draws = env_int("SC6VRR_SKIP_GS_DRAWS", 0);
-  if (dir_len) {
+  /* SC6VRR_RENOHDR needs the same device, factory and swap chain hooks. */
+  cfg_renohdr = renohdr_setup();
+  if (dir_len || cfg_renohdr) {
     HMODULE d3d11 = GetModuleHandleW(L"d3d11.dll"), dxgi = NULL;
-    if (!d3d11 || !shader_capture_open(dir) ||
+    if (!d3d11 || (dir_len && !shader_capture_open(dir)) ||
         !install_shader_capture((void *)GetProcAddress(d3d11, "D3D11CreateDevice"),
                                 (void *)GetProcAddress(d3d11, "D3D11CreateDeviceAndSwapChain")))
       log_msg("shaders: capture disabled (d3d11 %p, directory %s)", (void *)d3d11, dir);

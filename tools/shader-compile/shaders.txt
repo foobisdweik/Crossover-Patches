@@ -1,0 +1,6 @@
+# <output name> <target> <path in the RenoDX checkout>
+# UE4 LUT builder; the SC6 shader is byte-identical to Ace Combat 7's (CRC32 0x2179DAD2).
+0x2179DAD2 ps_5_0 src/games/unrealengine/lutbuilders/sm5/lutbuilder_0x2179DAD2.ps_5_x.hlsl
+# Final pass at Present: decodes the game image and encodes it for the scRGB swap chain.
+swap_chain_proxy_vs vs_5_0 src/games/unrealengine/swapchainproxy/swap_chain_proxy_vertex_shader.vs_5_x.hlsl
+swap_chain_proxy_ps ps_5_0 src/games/unrealengine/swapchainproxy/swap_chain_proxy_pixel_shader.ps_5_x.hlsl
