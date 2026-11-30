@@ -17,6 +17,7 @@
  */
 
 #include "mullion_buffer.hpp"
+#include "mullion_heartbeat.hpp"
 #include "mullion_diag.hpp"
 #include "mullion_format.hpp"
 #include "thread.hpp"
@@ -55,6 +56,7 @@ BufferAllocation::BufferAllocation(
     diag::Write(diag::Line("buffer", diag::Now(), obj_.handle, info_.length));
   gpuAddress_ = info_.gpu_address;
   mappedMemory_ = info_.memory.get_accessible_or_null();
+  kept_ = heartbeat::Keep(obj_, info_.length);
 };
 
 BufferAllocation::BufferAllocation(
@@ -111,6 +113,8 @@ BufferAllocation::BufferAllocation(
 
 void
 BufferAllocation::free() {
+  if (kept_)
+    heartbeat::Release(obj_);
   if (placed_buffer) {
     wsi::aligned_free(placed_buffer);
     placed_buffer = nullptr;
@@ -197,14 +201,20 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
     info.usage = usage;
 
     std::unique_ptr<BufferView> first;
-    for (uint64_t start = 0; !first || start + kTextureBufferWidth - kTextureBufferStep < texels;
-         start += kTextureBufferStep) {
-      info.width = std::min(texels - start, kTextureBufferWidth);
-      auto view = allocation->obj_.newTexture(info, start * texel_size, info.width * texel_size);
-      auto window = std::make_unique<BufferView>(
-          std::move(view), info.gpu_resource_id, allocation->suballocation_size_ / texel_size
-      );
-      first ? (void)first->windows.push_back(std::move(window)) : (void)(first = std::move(window));
+    if (allocation->sparse_tile_bytes) {
+      // Metal does not support creating a MTLTextureTypeTextureBuffer on a placement sparse MTLBuffer
+      // (newTextureWithDescriptor returns nil); shaders fall back to raw device-pointer loads/stores.
+      first = std::make_unique<BufferView>(WMT::Reference<WMT::Texture>{}, 0, texels);
+    } else {
+      for (uint64_t start = 0; !first || start + kTextureBufferWidth - kTextureBufferStep < texels;
+           start += kTextureBufferStep) {
+        info.width = std::min(texels - start, kTextureBufferWidth);
+        auto view = allocation->obj_.newTexture(info, start * texel_size, info.width * texel_size);
+        auto window = std::make_unique<BufferView>(
+            std::move(view), info.gpu_resource_id, allocation->suballocation_size_ / texel_size
+        );
+        first ? (void)first->windows.push_back(std::move(window)) : (void)(first = std::move(window));
+      }
     }
     allocation->cached_view_.push_back(std::move(first));
   }

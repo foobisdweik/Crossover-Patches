@@ -273,6 +273,11 @@ struct unixcall_mtldevice_newfxtemporalscaler {
   obj_handle_t ret;
 };
 
+struct unixcall_mtldevice_fxtemporalscalersupport {
+  obj_handle_t device;
+  struct WMTFXTemporalScalerSupport support;
+};
+
 struct unixcall_mtldevice_newfxspatialscaler {
   obj_handle_t device;
   struct WMTConstMemoryPointer info;
@@ -287,6 +292,7 @@ struct unixcall_mtlcommandbuffer_temporal_scale {
   obj_handle_t depth;
   obj_handle_t motion;
   obj_handle_t exposure;
+  obj_handle_t reactive;
   obj_handle_t fence;
   struct WMTConstMemoryPointer props;
 };
@@ -309,6 +315,20 @@ struct unixcall_mtldevice_newfxdenoisedscaler {
 struct unixcall_mtlcommandbuffer_denoised_scale {
   obj_handle_t cmdbuf;
   obj_handle_t scaler;
+  struct WMTConstMemoryPointer args;
+  bool metal4;
+};
+
+struct unixcall_mtldevice_newfxframeinterpolator {
+  obj_handle_t device;
+  struct WMTConstMemoryPointer info;
+  obj_handle_t ret;
+  bool metal4;
+};
+
+struct unixcall_mtlcommandbuffer_frame_interpolate {
+  obj_handle_t cmdbuf;
+  obj_handle_t interpolator;
   struct WMTConstMemoryPointer args;
   bool metal4;
 };
@@ -403,6 +423,11 @@ struct unixcall_get_os_version {
   uint64_t ret_patch;
 };
 
+struct unixcall_get_memory_state {
+  uint64_t ret_pressure;  // kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical
+  uint64_t ret_available; // bytes macOS can give without paging: free, inactive, purgeable and speculative pages
+};
+
 struct unixcall_mtldevice_newbinaryarchive {
   obj_handle_t device;
   struct WMTConstMemoryPointer url;
@@ -455,6 +480,10 @@ struct unixcall_write_cache_file {
   struct WMTConstMemoryPointer data;
   uint64_t size;
   uint64_t ret_success;
+};
+
+struct unixcall_remove_other_versions {
+  struct WMTConstMemoryPointer stem, kept;
 };
 
 struct unixcall_setmetalcachepath {

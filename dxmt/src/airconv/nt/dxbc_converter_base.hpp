@@ -625,6 +625,11 @@ public:
       const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *SampleIndex,
       llvm::Value *Level, mask_t Used = kMaskAll
   );
+  void WriteTexel(
+      const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *Value
+  );
+  llvm::Value *ReadSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value *Address);
+  void WriteSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *Value);
   llvm::Value *ExtractBits(llvm::Value *Width, llvm::Value *Offset, llvm::Value *Src, bool Signed);
   llvm::Value *InsertBits(llvm::Value *Width, llvm::Value *Offset, llvm::Value *Src, llvm::Value *Dst);
   llvm::Value *MaskedSumOfAbsDiff(llvm::Value *Ref, llvm::Value *Src, llvm::Value *Accum);
@@ -732,6 +737,11 @@ public:
     return ir.CreateICmpNE(ir.CreateAnd(Metadata, uint64_t(SM50_TEXEL_BUFFER_METADATA_RGB32) << 32), ir.getInt64(0));
   }
 
+  llvm::Value *
+  DecodeTextureBufferSparse(llvm::Value *Metadata) {
+    return ir.CreateICmpNE(ir.CreateAnd(Metadata, uint64_t(SM50_TEXEL_BUFFER_METADATA_SPARSE)), ir.getInt64(0));
+  }
+
   llvm::Value *ClampArrayIndex(llvm::Value *ShaderValue, llvm::Value *Metadata);
 
 
@@ -741,19 +751,22 @@ public:
   void HullGenerateWorkload(
       const char *Domain, llvm::Value *PatchIndex, llvm::Value *CountPtr, llvm::Value *DataPtr, uint32_t Capacity,
       llvm::Value *GroupsPtr, uint32_t GroupLimit, TessellatorPartitioning Partitioning,
-      llvm::ArrayRef<llvm::Value *> TessFactors
+      llvm::ArrayRef<llvm::Value *> TessFactors, llvm::Value *Templates
   );
 
   // a mesh threadgroup's group of workloads, `First` to `End`: its vertex `ThreadIndex`'s domain location, whether
   // the group has it, and whether every thread of the SIMD group has one; and its primitives, which all its threads
   // make together, `Lane` being each one's
-  llvm::Value *DomainGetGroupLayout(llvm::Value *First, llvm::Value *End, llvm::Value *Lane, llvm::Value *DataPtr);
+  // `Templates`: the device's tessellation templates (SM50_BINDING_INDEX_TESSELLATION_TEMPLATES), or null
+  llvm::Value *
+  DomainGetGroupLayout(llvm::Value *First, llvm::Value *End, llvm::Value *Lane, llvm::Value *DataPtr, llvm::Value *Templates);
   std::tuple<llvm::Value *, llvm::Value *, llvm::Value *> DomainGetGroupLocation(
-      llvm::Value *First, llvm::Value *End, llvm::Value *ThreadIndex, llvm::Value *Layout, llvm::Value *DataPtr
+      llvm::Value *First, llvm::Value *End, llvm::Value *ThreadIndex, llvm::Value *Layout, llvm::Value *DataPtr,
+      llvm::Value *Templates
   );
   void DomainGenerateGroup(
       llvm::Value *First, llvm::Value *End, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive,
-      llvm::Value *Behind, llvm::Value *Lane
+      llvm::Value *Behind, llvm::Value *Lane, llvm::Value *Templates
   );
 
   llvm::Value *DomainGetPatchIndex(llvm::Value *WorkloadIndex, llvm::Value *DataPtr);

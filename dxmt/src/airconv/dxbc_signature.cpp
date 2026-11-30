@@ -530,8 +530,10 @@ void handle_signature_ps(
       max_input_register = std::max(reg + 1, max_input_register);
       return;
     default:
-      // Unexpected/unhandled input system value: the declaration is ignored
-      break;
+      // Unexpected/unhandled input system value: the declaration is ignored, its register still counted, as the
+      // shader may read it
+      max_input_register = std::max(reg + 1, max_input_register);
+      return;
     }
     signature_handlers.push_back([=](SignatureContext &ctx) {
       ctx.prologue << init_input_reg(
@@ -564,8 +566,13 @@ void handle_signature_ps(
       max_input_register = std::max(reg + 1, max_input_register);
       return;
     case microsoft::D3D10_SB_NAME_PRIMITIVE_ID:
-      assigned_index = func_signature.DefineInput(InputPrimitiveID{});
-      break;
+      sm50_shader->ps_primitive_id = true;
+      signature_handlers.push_back([=](SignatureContext &ctx) {
+        auto index = ctx.func_signature.DefineInput(InputPrimitiveID{});
+        ctx.prologue << init_input_reg(index, reg, mask);
+      });
+      max_input_register = std::max(reg + 1, max_input_register);
+      return;
     // the coarse pixel's rate, which the coarse shading variant finds (io_binding_map's shading_rate), 1x1 elsewhere
     case D3D12_SB_NAME_SHADING_RATE:
       signature_handlers.push_back([=](SignatureContext &ctx) {
@@ -577,8 +584,10 @@ void handle_signature_ps(
       max_input_register = std::max(reg + 1, max_input_register);
       return;
     default:
-      // Unexpected/unhandled input system value: the declaration is ignored
-      break;
+      // Unexpected/unhandled input system value: the declaration is ignored, its register still counted, as the
+      // shader may read it
+      max_input_register = std::max(reg + 1, max_input_register);
+      return;
     }
     signature_handlers.push_back([=](SignatureContext &ctx) {
       ctx.prologue << init_input_reg(assigned_index, reg, mask);

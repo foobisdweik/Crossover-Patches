@@ -24,8 +24,8 @@ check_errors() {
   auto bridge = GetModuleHandleA("winemetal.dll");
   if (!bridge || !GetProcAddress(bridge, "SM50GetErrorMessage"))
     return true;
-  auto module = (BYTE *)GetModuleHandleA("d3d12core.dll");
-  if (!expect(module != nullptr, "no d3d12core module"))
+  auto module = (BYTE *)GetModuleHandleA("mullion_d3d12core.dll");
+  if (!expect(module != nullptr, "no mullion_d3d12core module"))
     return false;
   auto dos = (IMAGE_DOS_HEADER *)module;
   auto nt = (IMAGE_NT_HEADERS *)(module + dos->e_lfanew);
@@ -213,7 +213,7 @@ main(int argc, char **argv) {
     return 1;
   }
   ComPtr<ID3D12Device> device;
-  CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+  CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   ComPtr<ID3D12Device2> device2;
   CHECK(device.As(&device2));
   if (!check_errors())

@@ -1,3 +1,4 @@
+#include "mullion_heartbeat.hpp"
 #include "com/com_guid.hpp"
 #include "d3d11_fence.hpp"
 #include "d3d11_input_layout.hpp"
@@ -24,12 +25,14 @@
 #include "d3d11_resource.hpp"
 #include "d3d11_enumerable.hpp"
 #include "dxgi_object.hpp"
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <d3d11sdklayers.h>
 #include <deque>
 #include <mutex>
 #include <set>
+#include <span>
 #include "d3d11_4.h"
 #include "util_win32_compat.h"
 
@@ -398,6 +401,9 @@ public:
       info_queue_ = std::make_unique<D3D11InfoQueue>(container);
     is_traced_ = !!::GetModuleHandle("dxgitrace.dll");
     format_inspector_.Inspect(GetMTLDevice());
+    // D3D11 has no residency set of its own: its large buffers and textures stay wired while the GPU idles in the
+    // heartbeat's (src/mullion/mullion_heartbeat.hpp)
+    heartbeat::KeepAllocations(GetMTLDevice());
   }
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
@@ -447,6 +453,9 @@ public:
         ((desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) && (desc.BindFlags & D3D11_BIND_STREAM_OUTPUT)) ||
         !ValidUsage(desc.Usage, desc.BindFlags, desc.CPUAccessFlags, pInitialData) ||
         (desc.MiscFlags & (D3D11_RESOURCE_MISC_TILE_POOL | D3D11_RESOURCE_MISC_TILED)))
+      return E_INVALIDARG;
+    // GDI draws on textures only (Wine's d3d10core test_create_buffer has Windows refuse a buffer of it)
+    if (desc.MiscFlags & D3D11_RESOURCE_MISC_GDI_COMPATIBLE)
       return E_INVALIDARG;
 
     try {
@@ -650,10 +659,23 @@ public:
       WARN("Class linkage not supported");
 
     // no declaration is a geometry shader alone, which a count of none with a declaration is not, nor a stream past
-    // the last (Wine's test_stream_output has both from Windows)
-    if ((pSODeclaration && !NumEntries) ||
+    // the last (Wine's test_stream_output has both from Windows); entries and strides need their arrays, and there are
+    // at most D3D11_SO_BUFFER_SLOT_COUNT strides
+    if (!pSODeclaration != !NumEntries || (NumStrides && !pBufferStrides) || NumStrides > D3D11_SO_BUFFER_SLOT_COUNT ||
         (RasterizedStream >= D3D11_SO_STREAM_COUNT && RasterizedStream != D3D11_SO_NO_RASTERIZED_STREAM))
       return E_INVALIDARG;
+    // below 11_0 a declaration has Direct3D 10's limits: stream 0 is rasterized, there is one stride and only with
+    // entries, and each of several slots takes one entry ("Stream-Output Stage"; Wine's test_fl10_stream_output_desc,
+    // and its own check of the stride count)
+    if (GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) {
+      UINT per_slot[D3D11_SO_BUFFER_SLOT_COUNT] = {};
+      for (auto &entry : std::span(pSODeclaration, NumEntries))
+        if (entry.OutputSlot < std::size(per_slot))
+          per_slot[entry.OutputSlot]++;
+      if (RasterizedStream || NumStrides > 1 || (!NumEntries && NumStrides) ||
+          (per_slot[0] != NumEntries && std::ranges::any_of(per_slot, [](UINT count) { return count > 1; })))
+        return E_INVALIDARG;
+    }
     if (!NumEntries)
       return pipeline_cache_->AddGeometryShader(pShaderBytecode, BytecodeLength, ppGeometryShader);
 
@@ -1501,8 +1523,6 @@ public:
   virtual HRESULT STDMETHODCALLTYPE CreateFence(UINT64 InitialValue,
                                                 D3D11_FENCE_FLAG Flags,
                                                 REFIID riid, void **ppFence) final {
-    if (feature_flags_ & D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
-      return E_FAIL;
     return mullion::CreateFence(this, InitialValue, Flags, riid, ppFence);
   };
 
@@ -1806,6 +1826,29 @@ private:
   // last, so it goes first: it holds the D3D12 device and queue
   std::unique_ptr<D3D11On12Device> on12_;
 };
+
+bool
+MTLD3D11Device::PrepareFormatView(Texture *texture, WMTPixelFormat format) {
+  if (!texture->castsWithoutFormatView(format))
+    return true;
+  // a second view of the texture returns only once the first view's move can be taken
+  std::lock_guard<mullion::mutex> lock(format_view_mutex_);
+  auto moved = texture->formatViewMove();
+  if (!moved)
+    return true;
+  if (!moved->texture())
+    return false;
+  format_view_moves_.emplace_back(texture, std::move(moved));
+  format_view_pending_.store(true, std::memory_order_release);
+  return true;
+}
+
+std::vector<std::pair<Rc<Texture>, Rc<TextureAllocation>>>
+MTLD3D11Device::TakeFormatViewMoves() {
+  std::lock_guard<mullion::mutex> lock(format_view_mutex_);
+  format_view_pending_.store(false, std::memory_order_relaxed);
+  return std::exchange(format_view_moves_, {});
+}
 
 Com<IMTLDXGIDevice> CreateD3D11Device(std::unique_ptr<Device> &&device,
                                       IMTLDXGIAdapter *adapter,

@@ -69,7 +69,7 @@ count_compile(sm50_shader_t shader, SM50_SHADER_COMPILATION_ARGUMENT_DATA *args,
 
 static bool
 count_imports() {
-  auto module = (BYTE *)GetModuleHandleA("d3d12core.dll");
+  auto module = (BYTE *)GetModuleHandleA("mullion_d3d12core.dll");
   if (!GetModuleHandleA("winemetal.dll") || !module)
     return false;
   auto dos = (IMAGE_DOS_HEADER *)module;
@@ -208,7 +208,7 @@ main(int argc, char **argv) {
   step("seed %u: create and validate an empty library", seed);
   SetEnvironmentVariableA("MULLION_SHADER_CACHE", "0");
   ComPtr<ID3D12Device2> device;
-  CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+  CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
   const bool instrumented = count_imports();
   if (argc > 3) {
     step("seed %u: load persisted compute pipeline in another process", seed);

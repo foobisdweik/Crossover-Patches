@@ -1,5 +1,8 @@
 #import <Foundation/Foundation.h>
 #include <os/lock.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include "sqlite3.h"
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
@@ -89,14 +92,13 @@ versioned(NSString *path, uint64_t version) {
 }
 
 // no version reads what another stored, so a store that kept each grew by a whole version's conversions at every new
-// one: the files of the others go, those of the name itself among them (a store from before a version had its own).
-// a process that still has one open keeps it until it ends
+// one: the files beside `stem` whose names start as its does and not as `kept`'s go. a process that still has one
+// open keeps it until it ends
 static void
-remove_other_versions(NSString *path, NSString *kept) {
-  NSString *directory = [path stringByDeletingLastPathComponent];
-  NSString *stem = [[[path lastPathComponent] stringByDeletingPathExtension] stringByAppendingString:@"."];
+remove_other_versions(NSString *stem, NSString *kept) {
+  NSString *directory = [stem stringByDeletingLastPathComponent];
   for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory error:nil])
-    if ([name hasPrefix:stem] && ![name hasPrefix:[kept lastPathComponent]])
+    if ([name hasPrefix:[stem lastPathComponent]] && ![name hasPrefix:[kept lastPathComponent]])
       unlink([[directory stringByAppendingPathComponent:name] fileSystemRepresentation]);
 }
 
@@ -133,15 +135,21 @@ remove_other_versions(NSString *path, NSString *kept) {
   if (!taken && !reader_open(_dbPath, _sqlGet, &connection))
     return nil;
 
-  sqlite3_bind_blob64(connection.stmt, 1, key.bytes, key.length, SQLITE_STATIC);
+  int rc = sqlite3_bind_blob64(connection.stmt, 1, key.bytes, key.length, SQLITE_STATIC);
+  if (rc == SQLITE_OK)
+    rc = sqlite3_step(connection.stmt);
   dispatch_data_t result = nil;
-  if (sqlite3_step(connection.stmt) == SQLITE_ROW) {
+  if (rc == SQLITE_ROW) {
     // the value is SQLite's until the statement is reset, and the caller keeps it for as long as the function made
     // of it lives: it is copied out, and the connection given back
     const void *bytes = sqlite3_column_blob(connection.stmt, 0);
-    int len = sqlite3_column_bytes(connection.stmt, 0);
-    result = dispatch_data_create(bytes, len, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    if (!bytes && sqlite3_errcode(connection.db) == SQLITE_NOMEM)
+      rc = SQLITE_NOMEM;
+    else
+      result = dispatch_data_create(bytes, sqlite3_column_bytes(connection.stmt, 0), nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
   }
+  if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+    NSLog(@"[CacheReader] Lookup failed (%d): %s", rc, sqlite3_errmsg(connection.db));
   // the reset ends the read, so the next lookup on the connection sees what was written since
   sqlite3_reset(connection.stmt);
   sqlite3_clear_bindings(connection.stmt);
@@ -209,7 +217,9 @@ writes(void) {
       return nil;
     }
 
-    remove_other_versions(dbPath, versioned(dbPath, version));
+    // those of the name itself among them: a store from before a version had its own
+    remove_other_versions([[dbPath stringByDeletingPathExtension] stringByAppendingString:@"."],
+                          versioned(dbPath, version));
     dbPath = versioned(dbPath, version);
     NSString *lockPath = [dbPath stringByAppendingString:@"-lock"];
     _lock_fd = open([lockPath fileSystemRepresentation], O_RDWR | O_CREAT, 0666);
@@ -235,8 +245,24 @@ writes(void) {
       return nil;
     }
 
-    sqlite3_exec(_db, "PRAGMA journal_mode=WAL;", NULL, NULL, NULL);
-    sqlite3_exec(_db, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
+    sqlite3_stmt *mode = NULL;
+    int rc = sqlite3_prepare_v2(_db, "PRAGMA journal_mode=WAL;", -1, &mode, NULL);
+    if (rc == SQLITE_OK)
+      rc = sqlite3_step(mode);
+    const char *journal = rc == SQLITE_ROW ? (const char *)sqlite3_column_text(mode, 0) : NULL;
+    bool wal = journal && sqlite3_stricmp(journal, "wal") == 0;
+    if (!wal)
+      NSLog(@"[CacheWriter] Failed to enable WAL: %s", journal ? journal : sqlite3_errmsg(_db));
+    sqlite3_finalize(mode);
+    if (!wal) {
+      [self release];
+      return nil;
+    }
+    if (sqlite3_exec(_db, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL) != SQLITE_OK) {
+      NSLog(@"[CacheWriter] Failed to set synchronous=NORMAL: %s", sqlite3_errmsg(_db));
+      [self release];
+      return nil;
+    }
 
     NSString *tableName = [NSString stringWithFormat:@"cache_%llu", version];
     NSString *sqlCreate = [NSString stringWithFormat:@"CREATE TABLE IF NOT EXISTS %@ ("
@@ -268,11 +294,14 @@ writes(void) {
   [key retain];
   if (value)
     dispatch_retain(value);
+  // the queue can outlive its caller: keep the writer until the block has run
+  CacheWriter *writer = [self retain];
   dispatch_async(writes(), ^{
-    [self write:key value:value];
+    [writer write:key value:value];
     [key release];
     if (value)
       dispatch_release(value);
+    [writer release];
   });
 }
 
@@ -297,9 +326,10 @@ writes(void) {
   if (sqlite3_step(stmt) != SQLITE_DONE)
     NSLog(@"[CacheWriter] Failed to write: %s", sqlite3_errmsg(_db));
 
+  // SQLITE_STATIC borrows both blobs: reset finishes the statement before either is released
+  sqlite3_reset(stmt);
   if (flat)
     dispatch_release(flat);
-  sqlite3_reset(stmt);
   flock(_lock_fd, LOCK_UN);
 }
 
@@ -416,6 +446,18 @@ _WMTWriteCacheFile(void *obj) {
   return 0;
 }
 
+int
+_WMTRemoveOtherVersions(void *obj) {
+  struct unixcall_remove_other_versions *params = obj;
+  // the calling thread may have no pool of its own
+  @autoreleasepool {
+    NSString *stem = resolve_cache_dir([NSString stringWithUTF8String:params->stem.ptr], true);
+    if (stem)
+      remove_other_versions(stem, [NSString stringWithUTF8String:params->kept.ptr]);
+  }
+  return 0;
+}
+
 #ifndef MULLION_NO_PRIVATE_API
 
 extern void MTLSetShaderCachePath(NSString* path);
@@ -446,6 +488,98 @@ remove_archive_folders(NSString *cache) {
     });
 }
 
+// the bytes a folder takes on disk
+static uint64_t
+folder_bytes(NSString *folder) {
+  uint64_t total = 0;
+  NSDirectoryEnumerator *walk = [[NSFileManager defaultManager]
+                 enumeratorAtURL:[NSURL fileURLWithPath:folder]
+      includingPropertiesForKeys:@[ NSURLTotalFileAllocatedSizeKey ]
+                         options:0
+                    errorHandler:nil];
+  for (NSURL *file in walk) {
+    NSNumber *size = nil;
+    [file getResourceValue:&size forKey:NSURLTotalFileAllocatedSizeKey error:nil];
+    total += size.unsignedLongLongValue;
+  }
+  return total;
+}
+
+// each program keeps its Metal cache in a folder of its own ("mullion/<exe>/com.apple.metal"), which grows by every
+// pipeline it compiles, and nothing removed a program's once it was no longer played (2.9 GB for one game here). the
+// folders of all programs are held to MULLION_METAL_CACHE_LIMIT MB (default 8192; 0: no limit), checked at most once a
+// day: past it, the folders of the programs launched longest ago are emptied, off this thread, but never one a running process holds
+// (its lock), nor this process's own. a launch is recorded as its lock file's time
+static void
+limit_cache_folders(NSString *cache) {
+  const char *given = getenv("MULLION_METAL_CACHE_LIMIT");
+  uint64_t limit = (given && *given ? strtoull(given, NULL, 10) : 8192) << 20;
+  NSString *lock_path = [cache stringByAppendingPathComponent:@"mullion.lock"];
+  utimes(lock_path.fileSystemRepresentation, NULL);
+  if (!limit)
+    return;
+  NSString *programs = [[cache stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+  NSString *metal = cache.lastPathComponent;
+  if (![programs.lastPathComponent isEqualToString:@"mullion"])
+    return; // not the folders dxgi names
+  // sizing every program's folder walks thousands of files, CPU time a game or a test pays at its start: once a day
+  NSString *stamp = [programs stringByAppendingPathComponent:@".limited"];
+  struct stat st;
+  if (!stat(stamp.fileSystemRepresentation, &st) && time(NULL) - st.st_mtimespec.tv_sec < 24 * 3600)
+    return;
+  close(open(stamp.fileSystemRepresentation, O_WRONLY | O_CREAT | O_CLOEXEC, 0666));
+  utimes(stamp.fileSystemRepresentation, NULL);
+  [cache retain];
+  [programs retain];
+  [metal retain];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
+    @autoreleasepool {
+      NSMutableArray<NSArray *> *folders = [NSMutableArray array]; // [path, last launch, bytes]
+      uint64_t total = 0;
+      for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:programs error:nil]) {
+        NSString *folder = [[programs stringByAppendingPathComponent:name] stringByAppendingPathComponent:metal];
+        BOOL directory = NO;
+        if (![[NSFileManager defaultManager] fileExistsAtPath:folder isDirectory:&directory] || !directory)
+          continue;
+        uint64_t bytes = folder_bytes(folder);
+        total += bytes;
+        if ([folder isEqualToString:cache])
+          continue;
+        struct stat st;
+        NSString *lock = [folder stringByAppendingPathComponent:@"mullion.lock"];
+        double launched = !stat(lock.fileSystemRepresentation, &st) ? st.st_mtimespec.tv_sec
+                          : !stat(folder.fileSystemRepresentation, &st) ? st.st_mtimespec.tv_sec : 0;
+        [folders addObject:@[ folder, @(launched), @(bytes) ]];
+      }
+      [folders sortUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) {
+        return [a[1] compare:b[1]];
+      }];
+      for (NSArray *entry in folders) {
+        if (total <= limit)
+          break;
+        NSString *folder = entry[0];
+        int lock = open([folder stringByAppendingPathComponent:@"mullion.lock"].fileSystemRepresentation,
+                        O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+        if (lock < 0)
+          continue;
+        // a program that starts meanwhile waits for its folder to be emptied (remove_archive_folders), and keeps it
+        if (!flock(lock, LOCK_EX | LOCK_NB)) {
+          for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:folder error:nil])
+            if (![name isEqualToString:@"mullion.lock"])
+              [[NSFileManager defaultManager] removeItemAtPath:[folder stringByAppendingPathComponent:name] error:nil];
+          NSLog(@"[mullion] the Metal caches past %llu MB: emptied %@ (%llu MB)", limit >> 20, folder,
+                [entry[2] unsignedLongLongValue] >> 20);
+          total -= [entry[2] unsignedLongLongValue];
+        }
+        close(lock);
+      }
+    }
+    [cache release];
+    [programs release];
+    [metal release];
+  });
+}
+
 int
 _WMTSetMetalShaderCachePath(void *obj) {
   struct unixcall_setmetalcachepath *params = obj;
@@ -453,8 +587,10 @@ _WMTSetMetalShaderCachePath(void *obj) {
   NSString *resolved_path = resolve_cache_dir(path, false);
   MTLSetShaderCachePath(resolved_path);
   params->ret_success = [MTLGetShaderCachePath() isEqualToString:resolved_path];
-  if (params->ret_success)
+  if (params->ret_success) {
     remove_archive_folders(resolved_path);
+    limit_cache_folders(resolved_path);
+  }
   [path release];
   return 0;
 };

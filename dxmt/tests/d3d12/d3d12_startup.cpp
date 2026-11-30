@@ -27,8 +27,8 @@ main() {
   CHECK(factory->EnumAdapters1(0, &adapter));
   ComPtr<ID3D12Device> device;
   for (auto level : {D3D_FEATURE_LEVEL_12_2, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0})
-    if (!device && SUCCEEDED(D3D12CreateDevice(adapter.Get(), level, __uuidof(ID3D12Device), nullptr)))
-      CHECK(D3D12CreateDevice(adapter.Get(), level, IID_PPV_ARGS(&device)));
+    if (!device && SUCCEEDED(make_device(adapter.Get(), level, __uuidof(ID3D12Device), nullptr)))
+    CHECK(make_device(adapter.Get(), level, IID_PPV_ARGS(&device)));
   if (!expect(device != nullptr, "no device at 12_0 or above"))
     return verdict();
   ComPtr<ID3D12DeviceRemovedExtendedData1> dred1;

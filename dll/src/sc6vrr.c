@@ -3763,6 +3763,8 @@ static int swap_vtable_slots(void **vtable, const int *slots, void *const *hooks
   return 1;
 }
 
+#include "renohdr.c"
+
 /* The frame log needs the end of each frame, which is IDXGISwapChain::Present.
  * The exe imports CreateDXGIFactory and CreateDXGIFactory1 from dxgi.dll, so
  * those exports are hooked like the d3d11 ones. The factory's CreateSwapChain
@@ -3780,7 +3782,9 @@ static present_fn orig_present;
 static volatile LONG factory_hooked, present_hooked;
 
 static HRESULT WINAPI hook_present(void *swapchain, UINT sync_interval, UINT flags) {
-  frame_present();
+  renohdr_present((IDXGISwapChain *)swapchain);
+  if (shader_dir[0]) /* the frame log writes into the shader folder */
+    frame_present();
   waits_present();
   gpu_pass_present();
   prepass_present();
@@ -3795,10 +3799,12 @@ static void hook_swapchain(void *swapchain) {
   void *hooks[1] = {hook_present}, *originals[1];
   if (swap_vtable_slots(*(void ***)swapchain, slots, hooks, originals, 1, names))
     orig_present = (present_fn)originals[0];
+  renohdr_hook_swapchain(*(void ***)swapchain);
 }
 
 static HRESULT WINAPI hook_create_swapchain(void *factory, void *device, DXGI_SWAP_CHAIN_DESC *desc,
                                             void **swapchain) {
+  renohdr_swapchain_desc(desc);
   HRESULT hr = orig_create_swapchain(factory, device, desc, swapchain);
   if (SUCCEEDED(hr) && swapchain)
     hook_swapchain(*swapchain);
@@ -3925,8 +3931,11 @@ static HRESULT WINAPI hook_create_device(void *adapter, int driver_type, HMODULE
                                          void *level, void **context) {
   HRESULT hr = orig_create_device(adapter, driver_type, software, flags, levels, level_count, sdk_version,
                                   device, level, context);
-  if (SUCCEEDED(hr) && device && *device)
-    install_device_shader_hooks(*device);
+  if (SUCCEEDED(hr) && device && *device) {
+    renohdr_device(*device);
+    if (shader_dir[0])
+      install_device_shader_hooks(*device);
+  }
   return hr;
 }
 
@@ -3936,8 +3945,15 @@ static HRESULT WINAPI hook_create_device_swapchain(void *adapter, int driver_typ
                                                    void **device, void *level, void **context) {
   HRESULT hr = orig_create_device_swapchain(adapter, driver_type, software, flags, levels, level_count,
                                             sdk_version, desc, swapchain, device, level, context);
-  if (SUCCEEDED(hr) && device && *device)
-    install_device_shader_hooks(*device);
+  /* This path makes the swap chain itself, so the format change of
+   * renohdr_swapchain_desc never applies; log it so a test shows why. */
+  if (cfg_renohdr)
+    log_msg("renohdr: the game used D3D11CreateDeviceAndSwapChain; the back buffer stays as the game made it");
+  if (SUCCEEDED(hr) && device && *device) {
+    renohdr_device(*device);
+    if (shader_dir[0])
+      install_device_shader_hooks(*device);
+  }
   if (SUCCEEDED(hr) && swapchain)
     hook_swapchain(*swapchain);
   return hr;
@@ -4122,12 +4138,51 @@ static void hook_enable_hdr(void *settings, char enable, int nits) {
   int curve = nits < 1500 ? 1000 : 2000; /* the game only has 1000- and 2000-nit tone curves */
   *(volatile uint8_t *)ADDR(ADDR_RHI_SUPPORTS_HDR) = 1;
   set(device, curve == 1000 ? 5 : 6, CVAR_SET_BY_DEVICE_PROFILE); /* 5/6 = ACES 1000/2000 nit scRGB */
-  set(gamut, 2, CVAR_SET_BY_DEVICE_PROFILE);                      /* 2 = Rec2020 */
+  /* SC6VRR_HDR_GAMUT picks r.HDR.Display.ColorGamut: 0 = Rec709, 1 = DCI-P3,
+   * 2 = Rec2020 (default). scRGB uses Rec709 primaries, so 0 tests whether a
+   * gamut mismatch causes the washed-out picture. */
+  int gamut_value = env_int("SC6VRR_HDR_GAMUT", 2);
+  set(gamut, gamut_value, CVAR_SET_BY_DEVICE_PROFILE);
   set(on, 1, CVAR_SET_BY_DEVICE_PROFILE);
   *((uint8_t *)settings + 0xec) = 1;           /* bUseHDRDisplayOutput */
   *(int32_t *)((uint8_t *)settings + 0xf0) = curve; /* HDRDisplayOutputNits */
-  log_msg("hdr: EnableHDRDisplayOutput(%d from game, %d nits): forced on, output device %d (ACES %d nit scRGB), gamut Rec2020",
-          game_enable, nits, curve == 1000 ? 5 : 6, curve);
+  log_msg("hdr: EnableHDRDisplayOutput(%d from game, %d nits): forced on, output device %d (ACES %d nit scRGB), gamut %d",
+          game_enable, nits, curve == 1000 ? 5 : 6, curve, gamut_value);
+}
+
+/* When HDR turns on, the viewport (FD3D11Viewport::EnableHDR) calls a vendor
+ * function to switch the monitor to HDR. DXMT reports an AMD vendor ID, so the
+ * game calls SetHDRMonitorModeAMD. That function reads the display flags from
+ * the AGS (AMD GPU Services) device table before it calls agsSetDisplayMode.
+ * agsInit fails under DXMT (no AMD driver), so the game left the AGS context
+ * and the device table NULL, and the read crashed (measured 2026-11-17:
+ * access violation at +0x120f196, reading 0x40). macOS needs no monitor mode
+ * switch for EDR, so the guard skips the call while AGS is not initialized. */
+#define ADDR_HDR_MONITOR_AMD 0x14120f150ull /* SetHDRMonitorModeAMD(display, enable, gamut, max, min, mid, ...) */
+#define ADDR_AGS_CONTEXT 0x1442af030ull     /* AGSContext*, NULL after a failed agsInit */
+
+typedef void (*hdr_monitor_amd_fn)(uint32_t display, char enable, int gamut, float max_nits, float min_nits,
+                                   float mid_nits, float extra);
+static hdr_monitor_amd_fn orig_hdr_monitor_amd;
+
+static void hook_hdr_monitor_amd(uint32_t display, char enable, int gamut, float max_nits, float min_nits,
+                                 float mid_nits, float extra) {
+  if (!*(void *volatile *)ADDR(ADDR_AGS_CONTEXT)) {
+    log_msg("hdr: SetHDRMonitorModeAMD(display %u, enable %d) skipped: AGS not initialized", display, enable);
+    return;
+  }
+  orig_hdr_monitor_amd(display, enable, gamut, max_nits, min_nits, mid_nits, extra);
+}
+
+static void install_hdr_amd_guard(void) {
+  if (!bytes_match(ADDR(ADDR_HDR_MONITOR_AMD), "40535556574881ecb80000000f29b424a0000000")) {
+    log_msg("hdr: SetHDRMonitorModeAMD prologue mismatch; AMD guard not installed");
+    return;
+  }
+  MH_STATUS st = MH_CreateHook(ADDR(ADDR_HDR_MONITOR_AMD), hook_hdr_monitor_amd, (void **)&orig_hdr_monitor_amd);
+  if (st == MH_OK)
+    st = MH_EnableHook(ADDR(ADDR_HDR_MONITOR_AMD));
+  log_msg("hdr: SetHDRMonitorModeAMD guard %s (%d)", st == MH_OK ? "installed" : "failed", st);
 }
 
 static void install_hdr(void) {
@@ -4140,6 +4195,7 @@ static void install_hdr(void) {
   if (st == MH_OK)
     st = MH_EnableHook(ADDR(ADDR_ENABLE_HDR));
   log_msg("hdr: EnableHDRDisplayOutput hook %s (%d)", st == MH_OK ? "installed" : "failed", st);
+  install_hdr_amd_guard();
 }
 
 /* ---------- setup -------------------------------------------------------- */
@@ -5075,9 +5131,11 @@ static void setup(void) {
   char dir[MAX_PATH];
   DWORD dir_len = cfg_str("SC6VRR_SHADER_DIR", dir, sizeof(dir));
   cfg_skip_gs_draws = env_int("SC6VRR_SKIP_GS_DRAWS", 0);
-  if (dir_len) {
+  /* SC6VRR_RENOHDR needs the same device, factory and swap chain hooks. */
+  cfg_renohdr = renohdr_setup();
+  if (dir_len || cfg_renohdr) {
     HMODULE d3d11 = GetModuleHandleW(L"d3d11.dll"), dxgi = NULL;
-    if (!d3d11 || !shader_capture_open(dir) ||
+    if (!d3d11 || (dir_len && !shader_capture_open(dir)) ||
         !install_shader_capture((void *)GetProcAddress(d3d11, "D3D11CreateDevice"),
                                 (void *)GetProcAddress(d3d11, "D3D11CreateDeviceAndSwapChain")))
       log_msg("shaders: capture disabled (d3d11 %p, directory %s)", (void *)d3d11, dir);

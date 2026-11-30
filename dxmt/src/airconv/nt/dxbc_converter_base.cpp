@@ -1383,22 +1383,25 @@ Converter::operator()(const InstIntegerBinaryOpWithTwoDst &bin) {
       StoreOperand(bin.dst_low, ir.CreateMul(Src0Lo, Src1Lo));
     break;
   }
-  case IntegerBinaryOpWithTwoDst::UDiv:
+  case IntegerBinaryOpWithTwoDst::UDiv: {
+    // "dividing by 0 produces 0xffffffff for both the quotient and remainder" (D3D11.3 22.13.43, udiv). LLVM's division
+    // by zero is undefined, and a select after it does not make it defined: the passes may assume the divisor is not
+    // zero and drop the select, which they did where a firstbithigh read the remainder (tests/fuzz.py). so a zero
+    // divisor divides as one, as DXIL's division does here, and the select gives the all-ones
+    auto Divide = [&](llvm::Value *Dividend, llvm::Value *Divisor, bool Remainder) {
+      auto Zero = ir.CreateIsNull(Divisor);
+      auto Safe = ir.CreateSelect(Zero, ConstantInt::get(Divisor->getType(), 1), Divisor);
+      return ir.CreateSelect(
+          Zero, ConstantInt::getAllOnesValue(Divisor->getType()),
+          Remainder ? ir.CreateURem(Dividend, Safe) : ir.CreateUDiv(Dividend, Safe)
+      );
+    };
     if (!IsNull(bin.dst_hi))
-      StoreOperand(
-          bin.dst_hi,
-          ir.CreateSelect(
-              ir.CreateIsNull(Src1Hi), ConstantInt::getAllOnesValue(Src1Hi->getType()), ir.CreateUDiv(Src0Hi, Src1Hi)
-          )
-      );
+      StoreOperand(bin.dst_hi, Divide(Src0Hi, Src1Hi, false));
     if (!IsNull(bin.dst_low))
-      StoreOperand(
-          bin.dst_low,
-          ir.CreateSelect(
-              ir.CreateIsNull(Src1Lo), ConstantInt::getAllOnesValue(Src1Lo->getType()), ir.CreateURem(Src0Lo, Src1Lo)
-          )
-      );
+      StoreOperand(bin.dst_low, Divide(Src0Lo, Src1Lo, true));
     break;
+  }
   case IntegerBinaryOpWithTwoDst::UAddCarry: {
     if (!IsNull(bin.dst_hi))
       StoreOperand(bin.dst_hi, ir.CreateAdd(Src0Hi, Src1Hi));
@@ -1619,11 +1622,423 @@ Converter::WritableResidency(
   return Merged;
 }
 
+llvm::Value *
+Converter::ReadSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value *Address) {
+  auto TexelTy = air.getTexelType(Tex.Texture);
+  bool IsFloat = Tex.Texture.sample_type == llvm::air::Texture::sample_float;
+  auto Module = air.getModule();
+  const char *FnName = IsFloat ? "mullion.sparse_texel_read.f32" : "mullion.sparse_texel_read.i32";
+  auto Function = Module->getFunction(FnName);
+  if (!Function) {
+    auto I64 = ir.getInt64Ty();
+    auto I32 = ir.getInt32Ty();
+    auto I16 = ir.getInt16Ty();
+    auto I8 = ir.getInt8Ty();
+    auto F32 = ir.getFloatTy();
+    auto F16 = ir.getHalfTy();
+    Function = llvm::Function::Create(
+        llvm::FunctionType::get(TexelTy, {I64, I32, I32}, false),
+        llvm::GlobalValue::InternalLinkage, FnName, Module
+    );
+    auto Entry = llvm::BasicBlock::Create(ctx.llvm, "entry", Function);
+    auto Dispatch = llvm::BasicBlock::Create(ctx.llvm, "dispatch", Function);
+    auto DefaultBB = llvm::BasicBlock::Create(ctx.llvm, "default", Function);
+    llvm::IRBuilder<> B(Entry);
+    auto BaseAddr = Function->getArg(0);
+    auto Fmt = Function->getArg(1);
+    auto Idx = Function->getArg(2);
+    auto ZeroVec = llvm::ConstantAggregateZero::get(TexelTy);
+    auto OOB = B.CreateOr(B.CreateICmpEQ(Idx, B.getInt32(~0u)), B.CreateICmpEQ(BaseAddr, B.getInt64(0)));
+    B.CreateCondBr(OOB, DefaultBB, Dispatch);
+
+    B.SetInsertPoint(DefaultBB);
+    B.CreateRet(ZeroVec);
+
+    B.SetInsertPoint(Dispatch);
+    auto Idx64 = B.CreateZExt(Idx, I64);
+    auto Sw = B.CreateSwitch(Fmt, DefaultBB, 24);
+
+    auto PtrAt = [&](llvm::IRBuilder<> &C, llvm::Type *ElemTy, uint64_t StrideBytes, uint64_t ElemOff = 0) {
+      auto ByteOff = C.CreateAdd(C.CreateMul(Idx64, C.getInt64(StrideBytes)), C.getInt64(ElemOff));
+      auto Addr = C.CreateAdd(BaseAddr, ByteOff);
+      return C.CreateIntToPtr(Addr, llvm::PointerType::get(ElemTy, 1));
+    };
+    auto MakeVec = [&](llvm::IRBuilder<> &C, llvm::Value *r, llvm::Value *g, llvm::Value *b, llvm::Value *a) {
+      llvm::Value *v = llvm::UndefValue::get(TexelTy);
+      v = C.CreateInsertElement(v, r, uint64_t(0));
+      v = C.CreateInsertElement(v, g, uint64_t(1));
+      v = C.CreateInsertElement(v, b, uint64_t(2));
+      v = C.CreateInsertElement(v, a, uint64_t(3));
+      return v;
+    };
+
+    if (!IsFloat) {
+      auto Z = B.getInt32(0), One = B.getInt32(1);
+      auto AddIntCase = [&](uint32_t Code, llvm::Type *ElemTy, unsigned Comps, bool Signed) {
+        auto BB = llvm::BasicBlock::Create(ctx.llvm, "", Function);
+        Sw->addCase(B.getInt32(Code), BB);
+        llvm::IRBuilder<> C(BB);
+        unsigned Bytes = ElemTy->getPrimitiveSizeInBits() / 8;
+        llvm::Value *Vals[4] = {Z, Z, Z, One};
+        for (unsigned i = 0; i < Comps; i++) {
+          llvm::Value *v = C.CreateAlignedLoad(ElemTy, PtrAt(C, ElemTy, Bytes * Comps, Bytes * i), llvm::Align(Bytes));
+          if (Bytes < 4)
+            v = Signed ? C.CreateSExt(v, I32) : C.CreateZExt(v, I32);
+          Vals[i] = v;
+        }
+        C.CreateRet(MakeVec(C, Vals[0], Vals[1], Vals[2], Vals[3]));
+      };
+      AddIntCase(13, I8, 1, false);   // R8Uint
+      AddIntCase(14, I8, 1, true);    // R8Sint
+      AddIntCase(23, I16, 1, false);  // R16Uint
+      AddIntCase(24, I16, 1, true);   // R16Sint
+      AddIntCase(33, I8, 2, false);   // RG8Uint
+      AddIntCase(34, I8, 2, true);    // RG8Sint
+      AddIntCase(53, I32, 1, false);  // R32Uint
+      AddIntCase(54, I32, 1, true);   // R32Sint
+      AddIntCase(63, I16, 2, false);  // RG16Uint
+      AddIntCase(64, I16, 2, true);   // RG16Sint
+      AddIntCase(73, I8, 4, false);   // RGBA8Uint
+      AddIntCase(74, I8, 4, true);    // RGBA8Sint
+      AddIntCase(103, I32, 2, false); // RG32Uint
+      AddIntCase(104, I32, 2, true);  // RG32Sint
+      AddIntCase(113, I16, 4, false); // RGBA16Uint
+      AddIntCase(114, I16, 4, true);  // RGBA16Sint
+      AddIntCase(123, I32, 4, false); // RGBA32Uint
+      AddIntCase(124, I32, 4, true);  // RGBA32Sint
+      // RGB10A2Uint (91)
+      {
+        auto BB = llvm::BasicBlock::Create(ctx.llvm, "", Function);
+        Sw->addCase(B.getInt32(91), BB);
+        llvm::IRBuilder<> C(BB);
+        auto w = C.CreateAlignedLoad(I32, PtrAt(C, I32, 4), llvm::Align(4));
+        auto r = C.CreateAnd(w, C.getInt32(0x3ff));
+        auto g = C.CreateAnd(C.CreateLShr(w, 10), C.getInt32(0x3ff));
+        auto b = C.CreateAnd(C.CreateLShr(w, 20), C.getInt32(0x3ff));
+        auto a = C.CreateLShr(w, 30);
+        C.CreateRet(MakeVec(C, r, g, b, a));
+      }
+    } else {
+      auto Zf = llvm::ConstantFP::get(F32, 0.0), Onef = llvm::ConstantFP::get(F32, 1.0);
+      auto NegOnef = llvm::ConstantFP::get(F32, -1.0);
+      auto UnpackUnorm = [&](llvm::IRBuilder<> &C, llvm::Value *v, double Scale) {
+        return C.CreateFMul(C.CreateUIToFP(v, F32), llvm::ConstantFP::get(F32, Scale));
+      };
+      auto UnpackSnorm = [&](llvm::IRBuilder<> &C, llvm::Value *v, double Scale) {
+        auto f = C.CreateFMul(C.CreateSIToFP(v, F32), llvm::ConstantFP::get(F32, Scale));
+        return C.CreateSelect(C.CreateFCmpOLT(f, NegOnef), NegOnef, f);
+      };
+      auto AddNormCase = [&](uint32_t Code, llvm::Type *ElemTy, unsigned Comps, bool Signed, bool BGRA = false) {
+        auto BB = llvm::BasicBlock::Create(ctx.llvm, "", Function);
+        Sw->addCase(B.getInt32(Code), BB);
+        llvm::IRBuilder<> C(BB);
+        unsigned Bytes = ElemTy->getPrimitiveSizeInBits() / 8;
+        double Scale = Bytes == 1 ? (Signed ? 1.0 / 127.0 : 1.0 / 255.0) : (Signed ? 1.0 / 32767.0 : 1.0 / 65535.0);
+        llvm::Value *Vals[4] = {Zf, Zf, Zf, Onef};
+        for (unsigned i = 0; i < Comps; i++) {
+          auto raw = C.CreateAlignedLoad(ElemTy, PtrAt(C, ElemTy, Bytes * Comps, Bytes * i), llvm::Align(Bytes));
+          Vals[i] = Signed ? UnpackSnorm(C, raw, Scale) : UnpackUnorm(C, raw, Scale);
+        }
+        if (BGRA)
+          std::swap(Vals[0], Vals[2]);
+        C.CreateRet(MakeVec(C, Vals[0], Vals[1], Vals[2], Vals[3]));
+      };
+      auto AddFloatCase = [&](uint32_t Code, llvm::Type *ElemTy, unsigned Comps) {
+        auto BB = llvm::BasicBlock::Create(ctx.llvm, "", Function);
+        Sw->addCase(B.getInt32(Code), BB);
+        llvm::IRBuilder<> C(BB);
+        unsigned Bytes = ElemTy->getPrimitiveSizeInBits() / 8;
+        llvm::Value *Vals[4] = {Zf, Zf, Zf, Onef};
+        for (unsigned i = 0; i < Comps; i++) {
+          llvm::Value *v = C.CreateAlignedLoad(ElemTy, PtrAt(C, ElemTy, Bytes * Comps, Bytes * i), llvm::Align(Bytes));
+          if (ElemTy == F16)
+            v = C.CreateFPExt(v, F32);
+          Vals[i] = v;
+        }
+        C.CreateRet(MakeVec(C, Vals[0], Vals[1], Vals[2], Vals[3]));
+      };
+      AddNormCase(10, I8, 1, false);  // R8Unorm
+      AddNormCase(12, I8, 1, true);   // R8Snorm
+      AddNormCase(20, I16, 1, false); // R16Unorm
+      AddNormCase(22, I16, 1, true);  // R16Snorm
+      AddFloatCase(25, F16, 1);       // R16Float
+      AddNormCase(30, I8, 2, false);  // RG8Unorm
+      AddNormCase(32, I8, 2, true);   // RG8Snorm
+      AddFloatCase(55, F32, 1);       // R32Float
+      AddNormCase(60, I16, 2, false); // RG16Unorm
+      AddNormCase(62, I16, 2, true);  // RG16Snorm
+      AddFloatCase(65, F16, 2);       // RG16Float
+      AddNormCase(70, I8, 4, false);  // RGBA8Unorm
+      AddNormCase(72, I8, 4, true);   // RGBA8Snorm
+      AddNormCase(80, I8, 4, false, true); // BGRA8Unorm
+      AddFloatCase(105, F32, 2);      // RG32Float
+      AddNormCase(110, I16, 4, false); // RGBA16Unorm
+      AddNormCase(112, I16, 4, true);  // RGBA16Snorm
+      AddFloatCase(115, F16, 4);       // RGBA16Float
+      AddFloatCase(125, F32, 4);       // RGBA32Float
+      // RGB10A2Unorm (90)
+      {
+        auto BB = llvm::BasicBlock::Create(ctx.llvm, "", Function);
+        Sw->addCase(B.getInt32(90), BB);
+        llvm::IRBuilder<> C(BB);
+        auto w = C.CreateAlignedLoad(I32, PtrAt(C, I32, 4), llvm::Align(4));
+        auto r = UnpackUnorm(C, C.CreateAnd(w, C.getInt32(0x3ff)), 1.0 / 1023.0);
+        auto g = UnpackUnorm(C, C.CreateAnd(C.CreateLShr(w, 10), C.getInt32(0x3ff)), 1.0 / 1023.0);
+        auto b = UnpackUnorm(C, C.CreateAnd(C.CreateLShr(w, 20), C.getInt32(0x3ff)), 1.0 / 1023.0);
+        auto a = UnpackUnorm(C, C.CreateLShr(w, 30), 1.0 / 3.0);
+        C.CreateRet(MakeVec(C, r, g, b, a));
+      }
+    }
+  }
+  auto BaseAddr = ir.CreateLoad(ir.getInt64Ty(), ir.CreateConstGEP1_32(ir.getInt64Ty(), Tex.Range, 1));
+  auto Fmt = ir.CreateAnd(ir.CreateTrunc(Tex.Metadata, ir.getInt32Ty()), ir.getInt32(0x7fffffff));
+  return ir.CreateCall(Function, {BaseAddr, Fmt, Address});
+}
+
+void
+Converter::WriteSparseTexelBuffer(const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *Value) {
+  if (air.DiscardWrites)
+    return;
+  auto TexelTy = Value->getType();
+  bool IsFloat = Tex.Texture.sample_type == llvm::air::Texture::sample_float;
+  auto Module = air.getModule();
+  const char *FnName = IsFloat ? "mullion.sparse_texel_write.f32" : "mullion.sparse_texel_write.i32";
+  auto Function = Module->getFunction(FnName);
+  if (!Function) {
+    auto I64 = ir.getInt64Ty();
+    auto I32 = ir.getInt32Ty();
+    auto I16 = ir.getInt16Ty();
+    auto I8 = ir.getInt8Ty();
+    auto F32 = ir.getFloatTy();
+    auto F16 = ir.getHalfTy();
+    Function = llvm::Function::Create(
+        llvm::FunctionType::get(ir.getVoidTy(), {I64, I32, I32, TexelTy}, false),
+        llvm::GlobalValue::InternalLinkage, FnName, Module
+    );
+    auto Entry = llvm::BasicBlock::Create(ctx.llvm, "entry", Function);
+    auto Dispatch = llvm::BasicBlock::Create(ctx.llvm, "dispatch", Function);
+    auto DoneBB = llvm::BasicBlock::Create(ctx.llvm, "done", Function);
+    llvm::IRBuilder<> B(Entry);
+    auto BaseAddr = Function->getArg(0);
+    auto Fmt = Function->getArg(1);
+    auto Idx = Function->getArg(2);
+    auto Val = Function->getArg(3);
+    auto OOB = B.CreateOr(B.CreateICmpEQ(Idx, B.getInt32(~0u)), B.CreateICmpEQ(BaseAddr, B.getInt64(0)));
+    B.CreateCondBr(OOB, DoneBB, Dispatch);
+
+    B.SetInsertPoint(DoneBB);
+    B.CreateRetVoid();
+
+    B.SetInsertPoint(Dispatch);
+    auto Idx64 = B.CreateZExt(Idx, I64);
+    auto Sw = B.CreateSwitch(Fmt, DoneBB, 24);
+
+    auto PtrAt = [&](llvm::IRBuilder<> &C, llvm::Type *ElemTy, uint64_t StrideBytes, uint64_t ElemOff = 0) {
+      auto ByteOff = C.CreateAdd(C.CreateMul(Idx64, C.getInt64(StrideBytes)), C.getInt64(ElemOff));
+      auto Addr = C.CreateAdd(BaseAddr, ByteOff);
+      return C.CreateIntToPtr(Addr, llvm::PointerType::get(ElemTy, 1));
+    };
+
+    if (!IsFloat) {
+      auto AddIntCase = [&](uint32_t Code, llvm::Type *ElemTy, unsigned Comps) {
+        auto BB = llvm::BasicBlock::Create(ctx.llvm, "", Function);
+        Sw->addCase(B.getInt32(Code), BB);
+        llvm::IRBuilder<> C(BB);
+        unsigned Bytes = ElemTy->getPrimitiveSizeInBits() / 8;
+        for (unsigned i = 0; i < Comps; i++) {
+          llvm::Value *v = C.CreateExtractElement(Val, uint64_t(i));
+          if (Bytes < 4)
+            v = C.CreateTrunc(v, ElemTy);
+          C.CreateAlignedStore(v, PtrAt(C, ElemTy, Bytes * Comps, Bytes * i), llvm::Align(Bytes));
+        }
+        C.CreateRetVoid();
+      };
+      AddIntCase(13, I8, 1);  AddIntCase(14, I8, 1);
+      AddIntCase(23, I16, 1); AddIntCase(24, I16, 1);
+      AddIntCase(33, I8, 2);  AddIntCase(34, I8, 2);
+      AddIntCase(53, I32, 1); AddIntCase(54, I32, 1);
+      AddIntCase(63, I16, 2); AddIntCase(64, I16, 2);
+      AddIntCase(73, I8, 4);  AddIntCase(74, I8, 4);
+      AddIntCase(103, I32, 2); AddIntCase(104, I32, 2);
+      AddIntCase(113, I16, 4); AddIntCase(114, I16, 4);
+      AddIntCase(123, I32, 4); AddIntCase(124, I32, 4);
+      {
+        auto BB = llvm::BasicBlock::Create(ctx.llvm, "", Function);
+        Sw->addCase(B.getInt32(91), BB);
+        llvm::IRBuilder<> C(BB);
+        auto r = C.CreateAnd(C.CreateExtractElement(Val, uint64_t(0)), C.getInt32(0x3ff));
+        auto g = C.CreateShl(C.CreateAnd(C.CreateExtractElement(Val, uint64_t(1)), C.getInt32(0x3ff)), 10);
+        auto b = C.CreateShl(C.CreateAnd(C.CreateExtractElement(Val, uint64_t(2)), C.getInt32(0x3ff)), 20);
+        auto a = C.CreateShl(C.CreateAnd(C.CreateExtractElement(Val, uint64_t(3)), C.getInt32(0x3)), 30);
+        C.CreateAlignedStore(C.CreateOr(C.CreateOr(r, g), C.CreateOr(b, a)), PtrAt(C, I32, 4), llvm::Align(4));
+        C.CreateRetVoid();
+      }
+    } else {
+      auto Zf = llvm::ConstantFP::get(F32, 0.0), Onef = llvm::ConstantFP::get(F32, 1.0);
+      auto NegOnef = llvm::ConstantFP::get(F32, -1.0), Halff = llvm::ConstantFP::get(F32, 0.5);
+      auto Clamp = [&](llvm::IRBuilder<> &C, llvm::Value *x, llvm::Value *lo, llvm::Value *hi) {
+        x = C.CreateSelect(C.CreateFCmpOLT(x, lo), lo, x);
+        return C.CreateSelect(C.CreateFCmpOGT(x, hi), hi, x);
+      };
+      auto PackUnorm = [&](llvm::IRBuilder<> &C, llvm::Value *x, llvm::Type *DstTy, double MaxVal) {
+        auto c = Clamp(C, x, Zf, Onef);
+        return C.CreateFPToUI(C.CreateFAdd(C.CreateFMul(c, llvm::ConstantFP::get(F32, MaxVal)), Halff), DstTy);
+      };
+      auto PackSnorm = [&](llvm::IRBuilder<> &C, llvm::Value *x, llvm::Type *DstTy, double MaxVal) {
+        auto c = Clamp(C, x, NegOnef, Onef);
+        return C.CreateFPToSI(C.CreateFMul(c, llvm::ConstantFP::get(F32, MaxVal)), DstTy);
+      };
+      auto AddNormCase = [&](uint32_t Code, llvm::Type *ElemTy, unsigned Comps, bool Signed, bool BGRA = false) {
+        auto BB = llvm::BasicBlock::Create(ctx.llvm, "", Function);
+        Sw->addCase(B.getInt32(Code), BB);
+        llvm::IRBuilder<> C(BB);
+        unsigned Bytes = ElemTy->getPrimitiveSizeInBits() / 8;
+        double MaxVal = Bytes == 1 ? (Signed ? 127.0 : 255.0) : (Signed ? 32767.0 : 65535.0);
+        for (unsigned i = 0; i < Comps; i++) {
+          unsigned srcIdx = (BGRA && (i == 0 || i == 2)) ? (2 - i) : i;
+          auto f = C.CreateExtractElement(Val, uint64_t(srcIdx));
+          auto p = Signed ? PackSnorm(C, f, ElemTy, MaxVal) : PackUnorm(C, f, ElemTy, MaxVal);
+          C.CreateAlignedStore(p, PtrAt(C, ElemTy, Bytes * Comps, Bytes * i), llvm::Align(Bytes));
+        }
+        C.CreateRetVoid();
+      };
+      auto AddFloatCase = [&](uint32_t Code, llvm::Type *ElemTy, unsigned Comps) {
+        auto BB = llvm::BasicBlock::Create(ctx.llvm, "", Function);
+        Sw->addCase(B.getInt32(Code), BB);
+        llvm::IRBuilder<> C(BB);
+        unsigned Bytes = ElemTy->getPrimitiveSizeInBits() / 8;
+        for (unsigned i = 0; i < Comps; i++) {
+          llvm::Value *v = C.CreateExtractElement(Val, uint64_t(i));
+          if (ElemTy == F16)
+            v = C.CreateFPTrunc(v, F16);
+          C.CreateAlignedStore(v, PtrAt(C, ElemTy, Bytes * Comps, Bytes * i), llvm::Align(Bytes));
+        }
+        C.CreateRetVoid();
+      };
+      AddNormCase(10, I8, 1, false);  AddNormCase(12, I8, 1, true);
+      AddNormCase(20, I16, 1, false); AddNormCase(22, I16, 1, true);
+      AddFloatCase(25, F16, 1);
+      AddNormCase(30, I8, 2, false);  AddNormCase(32, I8, 2, true);
+      AddFloatCase(55, F32, 1);
+      AddNormCase(60, I16, 2, false); AddNormCase(62, I16, 2, true);
+      AddFloatCase(65, F16, 2);
+      AddNormCase(70, I8, 4, false);  AddNormCase(72, I8, 4, true);
+      AddNormCase(80, I8, 4, false, true);
+      AddFloatCase(105, F32, 2);
+      AddNormCase(110, I16, 4, false); AddNormCase(112, I16, 4, true);
+      AddFloatCase(115, F16, 4);
+      AddFloatCase(125, F32, 4);
+      {
+        auto BB = llvm::BasicBlock::Create(ctx.llvm, "", Function);
+        Sw->addCase(B.getInt32(90), BB);
+        llvm::IRBuilder<> C(BB);
+        auto r = PackUnorm(C, C.CreateExtractElement(Val, uint64_t(0)), I32, 1023.0);
+        auto g = C.CreateShl(PackUnorm(C, C.CreateExtractElement(Val, uint64_t(1)), I32, 1023.0), 10);
+        auto b = C.CreateShl(PackUnorm(C, C.CreateExtractElement(Val, uint64_t(2)), I32, 1023.0), 20);
+        auto a = C.CreateShl(PackUnorm(C, C.CreateExtractElement(Val, uint64_t(3)), I32, 3.0), 30);
+        C.CreateAlignedStore(C.CreateOr(C.CreateOr(r, g), C.CreateOr(b, a)), PtrAt(C, I32, 4), llvm::Align(4));
+        C.CreateRetVoid();
+      }
+    }
+  }
+  auto BaseAddr = ir.CreateLoad(ir.getInt64Ty(), ir.CreateConstGEP1_32(ir.getInt64Ty(), Tex.Range, 1));
+  auto Fmt = ir.CreateAnd(ir.CreateTrunc(Tex.Metadata, ir.getInt32Ty()), ir.getInt32(0x7fffffff));
+  ir.CreateCall(Function, {BaseAddr, Fmt, Address, Value});
+}
+
+void
+Converter::WriteTexel(
+    const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *Value
+) {
+  if (Tex.Logical == llvm::air::Texture::texture_buffer && Tex.Range) {
+    auto From = ir.GetInsertBlock();
+    auto Done = ir.GetInsertPoint() == From->end() ? llvm::BasicBlock::Create(ctx.llvm, "", From->getParent())
+                                                   : llvm::SplitBlock(From, &*ir.GetInsertPoint());
+    if (auto Branch = From->getTerminator())
+      Branch->eraseFromParent();
+    auto SparseBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
+    auto HWBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
+    ir.SetInsertPoint(From);
+    ir.CreateCondBr(DecodeTextureBufferSparse(Tex.Metadata), SparseBB, HWBB);
+
+    ir.SetInsertPoint(SparseBB);
+    WriteSparseTexelBuffer(Tex, Address, Value);
+    ir.CreateBr(Done);
+
+    ir.SetInsertPoint(HWBB);
+    air.CreateWrite(Tex.Texture, Tex.Handle, Address, ArrayIndex, nullptr, ir.getInt32(0), Value, Tex.GlobalCoherent);
+    ir.CreateBr(Done);
+
+    ir.SetInsertPoint(Done, Done->begin());
+    return;
+  }
+  air.CreateWrite(Tex.Texture, Tex.Handle, Address, ArrayIndex, nullptr, ir.getInt32(0), Value, Tex.GlobalCoherent);
+}
+
 std::pair<llvm::Value *, llvm::Value *>
 Converter::ReadTexel(
     const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *SampleIndex,
     llvm::Value *Level, mask_t Used
 ) {
+  if (Tex.Logical == llvm::air::Texture::texture_buffer && Tex.Range) {
+    auto From = ir.GetInsertBlock();
+    auto Done = ir.GetInsertPoint() == From->end() ? llvm::BasicBlock::Create(ctx.llvm, "", From->getParent())
+                                                   : llvm::SplitBlock(From, &*ir.GetInsertPoint());
+    if (auto Branch = From->getTerminator())
+      Branch->eraseFromParent();
+    auto SparseBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
+    auto HWBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
+    ir.SetInsertPoint(From);
+    ir.CreateCondBr(DecodeTextureBufferSparse(Tex.Metadata), SparseBB, HWBB);
+
+    ir.SetInsertPoint(SparseBB);
+    auto SparseVal = ReadSparseTexelBuffer(Tex, Address);
+    auto SparseEnd = ir.GetInsertBlock();
+    ir.CreateBr(Done);
+
+    ir.SetInsertPoint(HWBB);
+    auto [HWVal, HWRes] =
+        air.CreateRead(Tex.Texture, Tex.Handle, Address, ArrayIndex, SampleIndex, Level, Tex.GlobalCoherent);
+    llvm::Value *HWOut = HWVal;
+    if (!Tex.IsUAV && (Used & (kMaskComponentY | kMaskComponentZ))) {
+      auto HWFrom = ir.GetInsertBlock();
+      auto Three = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
+      auto HWMerge = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
+      ir.CreateCondBr(DecodeTextureBufferRGB32(Tex.Metadata), Three, HWMerge);
+      ir.SetInsertPoint(Three);
+      auto Past = ir.CreateICmpEQ(Address, llvm::ConstantInt::getAllOnesValue(Address->getType()));
+      auto Wide = HWVal;
+      for (unsigned i = 1; i < 3; i++) {
+        if (!(Used & (1 << i)))
+          continue;
+        auto At = ir.CreateSelect(Past, Address, ir.CreateAdd(Address, air.getInt(i)));
+        auto Texel = air.CreateRead(Tex.Texture, Tex.Handle, At, ArrayIndex, SampleIndex, Level, Tex.GlobalCoherent).first;
+        Wide = ir.CreateInsertElement(Wide, ir.CreateExtractElement(Texel, uint64_t(0)), i);
+      }
+      auto ThreeEnd = ir.GetInsertBlock();
+      ir.CreateBr(HWMerge);
+      ir.SetInsertPoint(HWMerge);
+      auto P = ir.CreatePHI(HWVal->getType(), 2);
+      P->addIncoming(HWVal, HWFrom);
+      P->addIncoming(Wide, ThreeEnd);
+      HWOut = P;
+    }
+    auto HWEnd = ir.GetInsertBlock();
+    ir.CreateBr(Done);
+
+    ir.SetInsertPoint(Done, Done->begin());
+    auto Merged = ir.CreatePHI(SparseVal->getType(), 2);
+    Merged->addIncoming(SparseVal, SparseEnd);
+    Merged->addIncoming(HWOut, HWEnd);
+    llvm::Value *MergedRes = nullptr;
+    if (HWRes) {
+      auto ResPhi = ir.CreatePHI(HWRes->getType(), 2);
+      ResPhi->addIncoming(llvm::ConstantInt::get(HWRes->getType(), 0), SparseEnd);
+      ResPhi->addIncoming(HWRes, HWEnd);
+      MergedRes = ResPhi;
+    }
+    return {Merged, MergedRes};
+  }
   auto [Value, Residency] =
       air.CreateRead(Tex.Texture, Tex.Handle, Address, ArrayIndex, SampleIndex, Level, Tex.GlobalCoherent);
   if (Tex.Range && Residency && !Tex.IsUAV && !SampleIndex && Address->getType()->isVectorTy())
@@ -1669,8 +2084,7 @@ Converter::operator()(const InstLoadUAVTyped &load) {
   const int32_t NoOffset[3] = {};
   auto [Address, ArrayIndex] = TexelAddress(*Tex, LoadOperand(load.src_address, kMaskAll), NoOffset, nullptr);
 
-  auto [Value, Residency] =
-      air.CreateRead(Tex->Texture, Tex->Handle, Address, ArrayIndex, nullptr, air.getInt(0), Tex->GlobalCoherent);
+  auto [Value, Residency] = ReadTexel(*Tex, Address, ArrayIndex, nullptr, air.getInt(0));
 
   StoreOperand(load.dst, MaskSwizzle(Value, GetMask(load.dst), Tex->Swizzle));
   StoreFeedback(load.feedback, Residency);
@@ -1686,7 +2100,7 @@ Converter::operator()(const InstStoreUAVTyped &store) {
 
   auto Value = LoadOperand(store.src, kMaskAll);
 
-  air.CreateWrite(Tex->Texture, Tex->Handle, Address, ArrayIndex, nullptr, ir.getInt32(0), Value, Tex->GlobalCoherent);
+  WriteTexel(*Tex, Address, ArrayIndex, Value);
 }
 
 std::pair<llvm::Value *, llvm::Value *>
@@ -1712,12 +2126,23 @@ Converter::TexelAddress(const TextureResourceHandle &Tex, llvm::Value *Coord, co
   llvm::Value *OOB = nullptr;
   if (Tex.Logical == llvm::air::Texture::texture_buffer) {
     OOB = ir.CreateICmpUGE(ir.CreateAdd(Address, OffsetValue), DecodeTextureBufferElement(Tex.Metadata));
+    auto Sparse = DecodeTextureBufferSparse(Tex.Metadata);
     auto Texels = ir.CreateSelect(DecodeTextureBufferRGB32(Tex.Metadata), air.getInt(3), air.getInt(1));
-    Address = ir.CreateAdd(ir.CreateMul(Address, Texels), DecodeTextureBufferOffset(Tex.Metadata));
+    auto HWAddr = ir.CreateAdd(ir.CreateMul(Address, Texels), DecodeTextureBufferOffset(Tex.Metadata));
+    Address = ir.CreateSelect(Sparse, Address, HWAddr);
   } else if (!Tex.IsUAV && Level && Info.is_mipmaped) {
-    // the view keeps the mip that holds its min-LOD clamp and every smaller one
-    auto MinLevel = air.CreateFPUnOp(llvm::air::AIRBuilder::floor, DecodeTextureMinLODClamp(Tex.Metadata));
-    OOB = ir.CreateICmpULT(Level, air.CreateConvertToUnsigned(MinLevel));
+    // the view keeps the mip that holds its min-LOD clamp and every smaller one, and has no mip past its last ("out
+    // of the range [0...(num miplevels in resource-1)]", ld): Metal reads a texture of one mip at any level as that mip
+    auto MinLOD = DecodeTextureMinLODClamp(Tex.Metadata);
+    if (auto *C = llvm::dyn_cast<llvm::ConstantInt>(Level); C && C->isZero()) {
+      // mip 0 always exists on any bound Metal texture (unbound slots are zeroed by Texture.Unbound),
+      // and 0 < uint(floor(MinLOD)) iff MinLOD >= 1.0f
+      OOB = ir.CreateFCmpOGE(MinLOD, llvm::ConstantFP::get(MinLOD->getType(), 1.0f));
+    } else {
+      auto MinLevel = air.CreateFPUnOp(llvm::air::AIRBuilder::floor, MinLOD);
+      auto Mips = air.CreateTextureQuery(Tex.Texture, Tex.Handle, llvm::air::Texture::num_mip_levels, ir.getInt32(0));
+      OOB = ir.CreateOr(ir.CreateICmpULT(Level, air.CreateConvertToUnsigned(MinLevel)), ir.CreateICmpUGE(Level, Mips));
+    }
   }
   if (!OffsetValue->isNullValue())
     Address = ir.CreateAdd(Address, OffsetValue);
@@ -2494,23 +2919,11 @@ Converter::SampleImplicit(
   if (auto Own = SamplerBiases.find(Bias); Own != SamplerBiases.end() && Own->second == SamplerMetadata)
     Isotropic =
         ir.CreateOr(Isotropic, ir.CreateICmpEQ(ir.CreateTrunc(SamplerMetadata, ir.getInt16Ty()), ir.getInt16(0)));
-  auto Gradients = [&] {
-    auto DDX = air.CreateDerivative(Coord, false), DDY = air.CreateDerivative(Coord, true);
-    return air.CreateSampleGrad(Tex.Texture, Tex.Handle, Sampler, Coord, ArrayIndex, BiasGradient(DDX, Bias),
-                                BiasGradient(DDY, Bias), MinLOD, Offset, Reference);
-  };
   // MULLION_AIRCONV_SKIP=table-sampler-implicit: a sampler not known here always takes the gradients
   static const bool Selects = [] {
     auto Skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
     return !Skip || !strstr(Skip, "table-sampler-implicit");
   }();
-  if (!Selects || isa<Constant>(Isotropic))
-    return Gradients();
-  // what a descriptor's sampler is is known only when the shader runs, from its metadata: one that is not anisotropic,
-  // or is unbiased as above, reads Metal's own LOD too, at several times the gradients' speed (#32: 2.23 against 8.29
-  // ms on an M1 Max). the whole quad takes one side, as the derivatives an implicit sample takes are its quad's and a
-  // lane's sampler need not be its quad's others' (NonUniformResourceIndex). MergeSampleBranchesPass joins the
-  // branches of a sampler's samples that follow each other
   auto &Context = air.getContext();
   auto QuadAll = air.getModule()->getOrInsertFunction(
       "air.quad_all", FunctionType::get(ir.getInt1Ty(), {ir.getInt1Ty()}, false),
@@ -2518,31 +2931,90 @@ Converter::SampleImplicit(
                                    {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                                    {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}})
   );
-  auto Whole = ir.CreateCall(QuadAll, {Isotropic});
-  Whole->addFnAttr(Attribute::ReadNone);
-  auto Head = ir.GetInsertBlock();
-  auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
-                                                 : SplitBlock(Head, &*ir.GetInsertPoint());
-  if (auto Branch = Head->getTerminator())
-    Branch->eraseFromParent();
-  auto Own = llvm::BasicBlock::Create(ctx.llvm, "sample_implicit", Head->getParent(), Tail);
-  auto Scaled = llvm::BasicBlock::Create(ctx.llvm, "sample_gradients", Head->getParent(), Tail);
-  ir.SetInsertPoint(Head);
-  ir.CreateCondBr(Whole, Own, Scaled)->setMetadata(llvm::air::SampleBranchMetadata, MDNode::get(Context, {}));
-  ir.SetInsertPoint(Own);
-  auto Implicit = Biased();
-  ir.CreateBr(Tail);
-  ir.SetInsertPoint(Scaled);
-  auto Gradient = Gradients();
-  ir.CreateBr(Tail);
-  ir.SetInsertPoint(Tail, Tail->begin());
-  auto Value = ir.CreatePHI(Implicit.first->getType(), 2);
-  auto Residency = ir.CreatePHI(Implicit.second->getType(), 2);
-  for (auto [Block, Read] : {std::pair{Own, Implicit}, std::pair{Scaled, Gradient}}) {
-    Value->addIncoming(Read.first, Block);
-    Residency->addIncoming(Read.second, Block);
-  }
-  return {Value, Residency};
+  // the whole quad reads Metal's own LOD where `Fits` holds for all its lanes, as the derivatives an implicit sample
+  // takes are its quad's and a lane's sampler need not be its quad's others' (NonUniformResourceIndex), and what
+  // `Other` reads where not; the branch, with the sample's value and residency joined after it, is at the insert point
+  auto Choose = [&](llvm::Value *Fits, auto &&Other, bool Mergeable) {
+    auto Whole = ir.CreateCall(QuadAll, {Fits});
+    Whole->addFnAttr(Attribute::ReadNone);
+    auto Head = ir.GetInsertBlock();
+    auto Tail = ir.GetInsertPoint() == Head->end() ? llvm::BasicBlock::Create(ctx.llvm, "", Head->getParent())
+                                                   : SplitBlock(Head, &*ir.GetInsertPoint());
+    if (auto Branch = Head->getTerminator())
+      Branch->eraseFromParent();
+    auto Own = llvm::BasicBlock::Create(ctx.llvm, "sample_implicit", Head->getParent(), Tail);
+    auto Scaled = llvm::BasicBlock::Create(ctx.llvm, "sample_gradients", Head->getParent(), Tail);
+    ir.SetInsertPoint(Head);
+    auto Branch = ir.CreateCondBr(Whole, Own, Scaled);
+    if (Mergeable)
+      Branch->setMetadata(llvm::air::SampleBranchMetadata, MDNode::get(Context, {}));
+    ir.SetInsertPoint(Own);
+    auto Implicit = Biased();
+    ir.CreateBr(Tail);
+    ir.SetInsertPoint(Scaled);
+    auto Read = Other();
+    auto End = ir.GetInsertBlock();
+    ir.CreateBr(Tail);
+    ir.SetInsertPoint(Tail, Tail->begin());
+    auto Value = ir.CreatePHI(Implicit.first->getType(), 2);
+    auto Residency = ir.CreatePHI(Implicit.second->getType(), 2);
+    for (auto [Block, Sampled] : {std::pair{Own, Implicit}, std::pair{End, Read}}) {
+      Value->addIncoming(Sampled.first, Block);
+      Residency->addIncoming(Sampled.second, Block);
+    }
+    return std::pair<llvm::Value *, llvm::Value *>{Value, Residency};
+  };
+  // Metal adds a bias to the LOD of the footprint's minor axis and holds the result to the anisotropy's limit:
+  // max(log2(minor) + bias, log2(major / limit)), a sampler's own bias and a sample's alike (an M5 Pro, macOS 27.3),
+  // where Direct3D adds the bias to the limited LOD: max(log2(minor), log2(major / limit)) + bias (7.18.11). they are
+  // the same while the footprint's ratio is within the limit, scaled by the bias where that is below zero, and there
+  // the sample reads Metal's own LOD as well: only a longer footprint takes the gradients. the ratio r of the
+  // footprint's axes, in texels, has r + 1 / r = (|dx|^2 + |dy|^2) / |dx x dy|, which is taken against the limit's
+  // without a root: r is at least one, and so is the limit that is asked. a quad the check above sends to Metal's
+  // LOD does not pay for this one
+  auto Footprint = [&] {
+    auto DDX = air.CreateDerivative(Coord, false), DDY = air.CreateDerivative(Coord, true);
+    auto Gradients = [&] {
+      return air.CreateSampleGrad(Tex.Texture, Tex.Handle, Sampler, Coord, ArrayIndex, BiasGradient(DDX, Bias),
+                                  BiasGradient(DDY, Bias), MinLOD, Offset, Reference);
+    };
+    if (!Selects)
+      return Gradients();
+    auto Float = air.getFloatTy();
+    auto Size = [&](Texture::Query Axis) {
+      return ir.CreateUIToFP(air.CreateTextureQuery(Tex.Texture, Tex.Handle, Axis, ir.getInt32(0)), Float);
+    };
+    auto Width = Size(Texture::width), Height = Size(Texture::height);
+    auto XU = ir.CreateFMul(ir.CreateExtractElement(DDX, uint64_t(0)), Width),
+         XV = ir.CreateFMul(ir.CreateExtractElement(DDX, uint64_t(1)), Height),
+         YU = ir.CreateFMul(ir.CreateExtractElement(DDY, uint64_t(0)), Width),
+         YV = ir.CreateFMul(ir.CreateExtractElement(DDY, uint64_t(1)), Height);
+    auto Squares = ir.CreateFAdd(
+        ir.CreateFAdd(ir.CreateFMul(XU, XU), ir.CreateFMul(XV, XV)),
+        ir.CreateFAdd(ir.CreateFMul(YU, YU), ir.CreateFMul(YV, YV))
+    );
+    auto Area = air.CreateFPUnOp(AIRBuilder::fabs, ir.CreateFSub(ir.CreateFMul(XU, YV), ir.CreateFMul(XV, YU)));
+    auto Limit = ir.CreateFMul(
+        ir.CreateUIToFP(Anisotropy, Float),
+        air.CreateFPUnOp(
+            AIRBuilder::exp2, air.CreateFPBinOp(AIRBuilder::fmin, Bias, llvm::ConstantFP::get(Float, 0.0))
+        )
+    );
+    auto Within = ir.CreateAnd(
+        ir.CreateFCmpOGE(Limit, llvm::ConstantFP::get(Float, 1.0)),
+        ir.CreateFCmpOLE(
+            Squares,
+            ir.CreateFMul(ir.CreateFAdd(Limit, ir.CreateFDiv(llvm::ConstantFP::get(Float, 1.0), Limit)), Area)
+        )
+    );
+    return Choose(ir.CreateOr(Isotropic, Within), Gradients, false);
+  };
+  if (!Selects || isa<Constant>(Isotropic))
+    return Footprint();
+  // what a descriptor's sampler is is known only when the shader runs, from its metadata: one that is not anisotropic,
+  // or is unbiased as above, reads Metal's own LOD too, at several times the gradients' speed (#32: 2.23 against 8.29
+  // ms on an M1 Max). MergeSampleBranchesPass joins the branches of a sampler's samples that follow each other
+  return Choose(Isotropic, Footprint, true);
 }
 
 std::pair<llvm::Value *, llvm::Value *>
@@ -3370,14 +3842,31 @@ Converter::LoadBufferWords(
   auto At = [&](unsigned Word, llvm::Value *Index) {
     return ir.CreateAdd(Index, llvm::ConstantInt::get(Index->getType(), Word));
   };
-  if (Within) {
+  auto Space = cast<llvm::PointerType>(Buf.Pointer->getType())->getAddressSpace();
+  unsigned FirstWord = Words ? std::countr_zero(Words) : 0;
+  unsigned LastWord = Words ? llvm::Log2_32(Words) : 0;
+  unsigned SpanWords = Words ? (LastWord - FirstWord + 1) : 0;
+  bool ContiguousVec = !Buf.GlobalCoherent && !Feedback && Space != 3 && SpanWords >= 2 &&
+                       Words == (llvm::maskTrailingOnes<uint32_t>(SpanWords) << FirstWord);
+  auto LoadVecWords = [&](llvm::Value *Idx) {
+    auto VecTy = llvm::FixedVectorType::get(ir.getInt32Ty(), SpanWords);
+    auto Ptr0 = CreateGEPInt32WithBoundCheck(Buf, At(FirstWord, Idx), true);
+    auto Loaded = ir.CreateAlignedLoad(VecTy, ir.CreatePointerCast(Ptr0, VecTy->getPointerTo(Space)), llvm::Align(4));
     llvm::Value *ValueVec = llvm::PoisonValue::get(air.getIntTy(4));
-    for (auto [DstComp, _] : EnumerateComponents(Words))
-      ValueVec = ir.CreateInsertElement(
-          ValueVec,
-          LoadBufferValue(Buf, ir.getInt32Ty(), CreateGEPInt32WithBoundCheck(Buf, At(DstComp, Index), true), true),
-          DstComp
-      );
+    for (unsigned c = 0; c < SpanWords; c++)
+      ValueVec = ir.CreateInsertElement(ValueVec, ir.CreateExtractElement(Loaded, c), FirstWord + c);
+    return ValueVec;
+  };
+  if (Within) {
+    llvm::Value *ValueVec = ContiguousVec ? LoadVecWords(Index) : [&] {
+      llvm::Value *V = llvm::PoisonValue::get(air.getIntTy(4));
+      for (auto [DstComp, _] : EnumerateComponents(Words))
+        V = ir.CreateInsertElement(
+            V, LoadBufferValue(Buf, ir.getInt32Ty(), CreateGEPInt32WithBoundCheck(Buf, At(DstComp, Index), true), true),
+            DstComp
+        );
+      return V;
+    }();
     auto Value = ir.CreateSelect(Within, ValueVec, llvm::Constant::getNullValue(ValueVec->getType()));
     return StoreOperand(Dst, MaskSwizzle(Value, Mask, Buf.Swizzle));
   }
@@ -3387,8 +3876,39 @@ Converter::LoadBufferWords(
       StoreFeedback(Feedback, BufferResidency(Ptr));
     return StoreOperand(Dst, MaskSwizzle(LoadBufferValue(Buf, ir.getInt32Ty(), Ptr), Mask));
   }
+  if (Buf.Bounds() && !Buf.StructureStride && ContiguousVec) {
+    auto TotalDwords = ir.CreateLShr(DecodeRawBufferByteLength(Buf.Metadata), 2);
+    auto AllIn = ir.CreateICmpULE(
+        ir.CreateAdd(ir.CreateZExt(Index, ir.getInt64Ty()), ir.getInt64(FirstWord + SpanWords)),
+        ir.CreateZExt(TotalDwords, ir.getInt64Ty())
+    );
+    auto Head = ir.GetInsertBlock();
+    auto Fast = llvm::BasicBlock::Create(air.getContext(), "load_vec", Head->getParent());
+    auto Slow = llvm::BasicBlock::Create(air.getContext(), "load_oob", Head->getParent());
+    auto Join = llvm::BasicBlock::Create(air.getContext(), "load_join", Head->getParent());
+    ir.CreateCondBr(AllIn, Fast, Slow);
+    ir.SetInsertPoint(Fast);
+    auto FastVal = LoadVecWords(Index);
+    auto FastEnd = ir.GetInsertBlock();
+    ir.CreateBr(Join);
+    ir.SetInsertPoint(Slow);
+    llvm::Value *SlowVal = llvm::PoisonValue::get(air.getIntTy(4));
+    for (auto [DstComp, _] : EnumerateComponents(Words)) {
+      auto Ptr = CreateGEPInt32WithBoundCheck(Buf, At(DstComp, Index), false);
+      SlowVal = ir.CreateInsertElement(SlowVal, LoadBufferValue(Buf, ir.getInt32Ty(), Ptr, false), DstComp);
+    }
+    auto SlowEnd = ir.GetInsertBlock();
+    ir.CreateBr(Join);
+    ir.SetInsertPoint(Join);
+    auto Phi = ir.CreatePHI(air.getIntTy(4), 2);
+    Phi->addIncoming(FastVal, FastEnd);
+    Phi->addIncoming(SlowVal, SlowEnd);
+    return StoreOperand(Dst, MaskSwizzle(Phi, Mask, Buf.Swizzle));
+  }
   auto Last = Feedback ? nullptr : At(llvm::Log2_32(Words), Index);
   auto ValueVec = LoadBufferUnits(Buf, Index, Last, sizeof(uint32_t), [&](llvm::Value *Index, bool Inside) {
+    if ((Inside || !Buf.Bounds()) && ContiguousVec)
+      return LoadVecWords(Index);
     llvm::Value *ValueVec = llvm::PoisonValue::get(air.getIntTy(4));
     for (auto [DstComp, _] : EnumerateComponents(Words)) {
       auto Ptr = CreateGEPInt32WithBoundCheck(Buf, At(DstComp, Index), Inside);
@@ -3460,6 +3980,43 @@ Converter::operator()(const InstStoreRaw &store) {
   auto Index = ir.CreateLShr(LoadOperand(store.dst_byte_offset, kMaskComponentX), 2);
 
   auto Value = LoadOperand(store.src, Buf->Mask);
+  unsigned Span = std::popcount(Buf->Mask);
+  auto Space = cast<llvm::PointerType>(Buf->Pointer->getType())->getAddressSpace();
+  if (!Volatile && !Buf->GlobalCoherent && Span >= 2) {
+    auto EmitVec = [&](llvm::Value *BaseIdx) {
+      auto VecTy = llvm::FixedVectorType::get(ir.getInt32Ty(), Span);
+      llvm::Value *Vec = llvm::UndefValue::get(VecTy);
+      for (unsigned i = 0; i < Span; i++)
+        Vec = ir.CreateInsertElement(Vec, ExtractElement(Value, i), i);
+      auto Ptr0 = ir.CreateGEP(ir.getInt32Ty(), ir.CreatePointerCast(Buf->Pointer, ir.getInt32Ty()->getPointerTo(Space)), {BaseIdx});
+      ir.CreateAlignedStore(Vec, ir.CreatePointerCast(Ptr0, VecTy->getPointerTo(Space)), llvm::Align(4));
+    };
+    if (!Buf->Bounds()) {
+      EmitVec(Index);
+      return;
+    }
+    auto TotalDwords = ir.CreateLShr(DecodeRawBufferByteLength(Buf->Metadata), 2);
+    auto AllIn = ir.CreateICmpULE(
+        ir.CreateAdd(ir.CreateZExt(Index, ir.getInt64Ty()), ir.getInt64(Span)),
+        ir.CreateZExt(TotalDwords, ir.getInt64Ty())
+    );
+    auto Head = ir.GetInsertBlock();
+    auto Fast = llvm::BasicBlock::Create(air.getContext(), "store_vec", Head->getParent());
+    auto Slow = llvm::BasicBlock::Create(air.getContext(), "store_oob", Head->getParent());
+    auto Join = llvm::BasicBlock::Create(air.getContext(), "store_join", Head->getParent());
+    ir.CreateCondBr(AllIn, Fast, Slow);
+    ir.SetInsertPoint(Fast);
+    EmitVec(Index);
+    ir.CreateBr(Join);
+    ir.SetInsertPoint(Slow);
+    for (auto [DstComp, _] : EnumerateComponents(Buf->Mask)) {
+      auto Ptr = CreateGEPInt32WithBoundCheck(Buf.value(), ir.CreateAdd(Index, llvm::ConstantInt::get(Index->getType(), DstComp)));
+      ir.CreateStore(ExtractElement(Value, DstComp), Ptr, false);
+    }
+    ir.CreateBr(Join);
+    ir.SetInsertPoint(Join);
+    return;
+  }
 
   for (auto [DstComp, _] : EnumerateComponents(Buf->Mask)) {
     auto Ptr = CreateGEPInt32WithBoundCheck(Buf.value(), ir.CreateAdd(Index, llvm::ConstantInt::get(Index->getType(), DstComp)));
@@ -3491,15 +4048,47 @@ Converter::operator()(const InstStoreStructured &store) {
   if (air.DiscardWrites && !Volatile)
     return;
 
-  // in 64 bits: an element index scaled by the stride can wrap 32 and pass the bounds check
-  auto IndexStruct = ir.CreateMul(
-      ir.getInt64(Buf->StructureStride >> 2), ir.CreateZExt(LoadOperand(store.dst_address, kMaskComponentX), ir.getInt64Ty())
-  );
-  auto Index = ir.CreateAdd(
-      IndexStruct, ir.CreateZExt(ir.CreateLShr(LoadOperand(store.dst_byte_offset, kMaskComponentX), 2), ir.getInt64Ty())
-  );
-
+  auto Element = LoadOperand(store.dst_address, kMaskComponentX);
+  auto Inner = LoadOperand(store.dst_byte_offset, kMaskComponentX);
   auto Value = LoadOperand(store.src, Buf->Mask);
+  unsigned Span = std::popcount(Buf->Mask);
+  auto Space = cast<llvm::PointerType>(Buf->Pointer->getType())->getAddressSpace();
+  if (!Volatile && !Buf->GlobalCoherent && Span >= 2) {
+    auto EmitVec = [&](llvm::Value *BaseIdx) {
+      auto VecTy = llvm::FixedVectorType::get(ir.getInt32Ty(), Span);
+      llvm::Value *Vec = llvm::UndefValue::get(VecTy);
+      for (unsigned i = 0; i < Span; i++)
+        Vec = ir.CreateInsertElement(Vec, ExtractElement(Value, i), i);
+      auto Ptr0 = ir.CreateGEP(ir.getInt32Ty(), ir.CreatePointerCast(Buf->Pointer, ir.getInt32Ty()->getPointerTo(Space)), {BaseIdx});
+      ir.CreateAlignedStore(Vec, ir.CreatePointerCast(Ptr0, VecTy->getPointerTo(Space)), llvm::Align(4));
+    };
+    if (!Buf->Bounds()) {
+      auto IndexStruct = ir.CreateMul(ir.getInt64(Buf->StructureStride >> 2), ir.CreateZExt(Element, ir.getInt64Ty()));
+      auto Index = ir.CreateAdd(IndexStruct, ir.CreateZExt(ir.CreateLShr(Inner, 2), ir.getInt64Ty()));
+      EmitVec(Index);
+      return;
+    }
+    if (auto Fixed = dyn_cast<llvm::ConstantInt>(Inner);
+        Fixed && Fixed->getZExtValue() + 4 * Span <= Buf->StructureStride) {
+      auto At = ir.CreateLShr(ir.CreateAdd(ir.CreateMul(Element, ir.getInt32(Buf->StructureStride)), Fixed), 2);
+      auto Within = ir.CreateICmpULT(
+          Element, ir.CreateUDiv(DecodeRawBufferByteLength(Buf->Metadata), ir.getInt32(Buf->StructureStride))
+      );
+      auto Head = ir.GetInsertBlock();
+      auto Body = llvm::BasicBlock::Create(air.getContext(), "store_vec", Head->getParent());
+      auto Join = llvm::BasicBlock::Create(air.getContext(), "store_join", Head->getParent());
+      ir.CreateCondBr(Within, Body, Join);
+      ir.SetInsertPoint(Body);
+      EmitVec(ir.CreateZExt(At, ir.getInt64Ty()));
+      ir.CreateBr(Join);
+      ir.SetInsertPoint(Join);
+      return;
+    }
+  }
+
+  // in 64 bits: an element index scaled by the stride can wrap 32 and pass the bounds check
+  auto IndexStruct = ir.CreateMul(ir.getInt64(Buf->StructureStride >> 2), ir.CreateZExt(Element, ir.getInt64Ty()));
+  auto Index = ir.CreateAdd(IndexStruct, ir.CreateZExt(ir.CreateLShr(Inner, 2), ir.getInt64Ty()));
 
   for (auto [DstComp, _] : EnumerateComponents(Buf->Mask)) {
     auto Ptr = CreateGEPInt32WithBoundCheck(Buf.value(), ir.CreateAdd(Index, llvm::ConstantInt::get(Index->getType(), DstComp)));
@@ -3631,8 +4220,23 @@ Converter::operator()(const InstAtomicImmIncrement &atomic) {
   if (!Ctr)
     return;
 
-  auto Value = air.CreateAtomicRMW(AtomicRMWInst::Add, Ctr->Pointer, ir.getInt32(1));
-  StoreOperand(atomic.dst, Value);
+  auto *ptr = Ctr->Pointer;
+  auto *orig_bb = ir.GetInsertBlock();
+  auto *merge_bb = ir.GetInsertPoint() == orig_bb->end() ? llvm::BasicBlock::Create(ctx.llvm, "", ctx.function)
+                                                         : llvm::SplitBlock(orig_bb, &*ir.GetInsertPoint());
+  if (auto *term = orig_bb->getTerminator())
+    term->eraseFromParent();
+  auto *then_bb = llvm::BasicBlock::Create(ctx.llvm, "", ctx.function, merge_bb);
+  ir.SetInsertPoint(orig_bb);
+  ir.CreateCondBr(ir.CreateIsNotNull(ptr), then_bb, merge_bb);
+  ir.SetInsertPoint(then_bb);
+  auto *Value = air.CreateAtomicRMW(AtomicRMWInst::Add, ptr, ir.getInt32(1));
+  ir.CreateBr(merge_bb);
+  merge_bb->empty() ? ir.SetInsertPoint(merge_bb) : ir.SetInsertPoint(&*merge_bb->getFirstInsertionPt());
+  auto *phi = ir.CreatePHI(ir.getInt32Ty(), 2);
+  phi->addIncoming(ir.getInt32(0), orig_bb);
+  phi->addIncoming(Value, then_bb);
+  StoreOperand(atomic.dst, phi);
 }
 void
 Converter::operator()(const InstAtomicImmDecrement &atomic) {
@@ -3643,9 +4247,25 @@ Converter::operator()(const InstAtomicImmDecrement &atomic) {
   if (!Ctr)
     return;
 
-  auto Value = air.CreateAtomicRMW(AtomicRMWInst::Sub, Ctr->Pointer, ir.getInt32(1));
+  auto *ptr = Ctr->Pointer;
+  auto *orig_bb = ir.GetInsertBlock();
+  auto *merge_bb = ir.GetInsertPoint() == orig_bb->end() ? llvm::BasicBlock::Create(ctx.llvm, "", ctx.function)
+                                                         : llvm::SplitBlock(orig_bb, &*ir.GetInsertPoint());
+  if (auto *term = orig_bb->getTerminator())
+    term->eraseFromParent();
+  auto *then_bb = llvm::BasicBlock::Create(ctx.llvm, "", ctx.function, merge_bb);
+  ir.SetInsertPoint(orig_bb);
+  ir.CreateCondBr(ir.CreateIsNotNull(ptr), then_bb, merge_bb);
+  ir.SetInsertPoint(then_bb);
+  auto *Value = air.CreateAtomicRMW(AtomicRMWInst::Sub, ptr, ir.getInt32(1));
   // imm_atomic_consume returns new value
-  StoreOperand(atomic.dst, ir.CreateSub(Value, ir.getInt32(1)));
+  auto *Updated = ir.CreateSub(Value, ir.getInt32(1));
+  ir.CreateBr(merge_bb);
+  merge_bb->empty() ? ir.SetInsertPoint(merge_bb) : ir.SetInsertPoint(&*merge_bb->getFirstInsertionPt());
+  auto *phi = ir.CreatePHI(ir.getInt32Ty(), 2);
+  phi->addIncoming(ir.getInt32(0), orig_bb);
+  phi->addIncoming(Updated, then_bb);
+  StoreOperand(atomic.dst, phi);
 }
 
 llvm::Optional<InterpolantHandle>
@@ -3756,7 +4376,7 @@ void
 Converter::HullGenerateWorkload(
     const char *Domain, llvm::Value *PatchIndex, llvm::Value *CountPtr, llvm::Value *DataPtr, uint32_t Capacity,
     llvm::Value *GroupsPtr, uint32_t GroupLimit, TessellatorPartitioning Partitioning,
-    llvm::ArrayRef<llvm::Value *> TessFactors
+    llvm::ArrayRef<llvm::Value *> TessFactors, llvm::Value *Templates
 ) {
   using namespace llvm;
 
@@ -3784,6 +4404,7 @@ Converter::HullGenerateWorkload(
       ir.getInt32((uint32_t)Partitioning)
   };
   Ops.append(TessFactors.begin(), TessFactors.end());
+  Ops.push_back(Templates ? Templates : llvm::Constant::getNullValue(ir.getInt32Ty()->getPointerTo(1)));
   SmallVector<Type *> Tys;
   for (auto Op : Ops)
     Tys.push_back(Op->getType());
@@ -3858,7 +4479,9 @@ Converter::DomainGetLocation(llvm::Value *WorkloadIndex, llvm::Value *ThreadInde
 }
 
 llvm::Value *
-Converter::DomainGetGroupLayout(llvm::Value *First, llvm::Value *End, llvm::Value *Lane, llvm::Value *DataPtr) {
+Converter::DomainGetGroupLayout(
+    llvm::Value *First, llvm::Value *End, llvm::Value *Lane, llvm::Value *DataPtr, llvm::Value *Templates
+) {
   using namespace llvm;
 
   auto &Context = air.getContext();
@@ -3869,7 +4492,9 @@ Converter::DomainGetGroupLayout(llvm::Value *First, llvm::Value *End, llvm::Valu
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
   );
-  SmallVector<Value *> Ops{First, End, Lane, DataPtr};
+  SmallVector<Value *> Ops{
+      First, End, Lane, DataPtr, Templates ? Templates : llvm::Constant::getNullValue(ir.getInt32Ty()->getPointerTo(1))
+  };
   SmallVector<Type *> Tys;
   for (auto Op : Ops)
     Tys.push_back(Op->getType());
@@ -3881,7 +4506,8 @@ Converter::DomainGetGroupLayout(llvm::Value *First, llvm::Value *End, llvm::Valu
 
 std::tuple<llvm::Value *, llvm::Value *, llvm::Value *>
 Converter::DomainGetGroupLocation(
-    llvm::Value *First, llvm::Value *End, llvm::Value *ThreadIndex, llvm::Value *Layout, llvm::Value *DataPtr
+    llvm::Value *First, llvm::Value *End, llvm::Value *ThreadIndex, llvm::Value *Layout, llvm::Value *DataPtr,
+    llvm::Value *Templates
 ) {
   using namespace llvm;
 
@@ -3893,7 +4519,10 @@ Converter::DomainGetGroupLocation(
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
   );
-  SmallVector<Value *> Ops{First, End, ThreadIndex, Layout, DataPtr};
+  SmallVector<Value *> Ops{
+      First, End, ThreadIndex, Layout, DataPtr,
+      Templates ? Templates : llvm::Constant::getNullValue(ir.getInt32Ty()->getPointerTo(1))
+  };
   SmallVector<Type *> Tys;
   for (auto Op : Ops)
     Tys.push_back(Op->getType());
@@ -3914,7 +4543,7 @@ Converter::DomainGetGroupLocation(
 void
 Converter::DomainGenerateGroup(
     llvm::Value *First, llvm::Value *End, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive,
-    llvm::Value *Behind, llvm::Value *Lane
+    llvm::Value *Behind, llvm::Value *Lane, llvm::Value *Templates
 ) {
   using namespace llvm;
 
@@ -3928,7 +4557,8 @@ Converter::DomainGenerateGroup(
   );
   auto TyBehind = ir.getInt32Ty()->getPointerTo(3);
   SmallVector<Value *> Ops{
-      First, End, DataPtr, air.getMeshHandle(), Behind ? Behind : llvm::Constant::getNullValue(TyBehind), Lane
+      First, End, DataPtr, air.getMeshHandle(), Behind ? Behind : llvm::Constant::getNullValue(TyBehind), Lane,
+      Templates ? Templates : llvm::Constant::getNullValue(ir.getInt32Ty()->getPointerTo(1))
   };
   SmallVector<Type *> Tys;
   for (auto Op : Ops)
@@ -4173,9 +4803,10 @@ Converter::UseFastMath(bool OptOut) {
 
   /**
   TODO(airconv): provides option to allow NaN/INF
-  TODO(invariance-analysis): for now fp contraction&refactoring is simply disabled for pre-raster stage to reduce the
-  chance of depth prepass z-fighting. However if the game (e.g. SotTR) uses two versions of expression (mul+add vs. fma)
-  this is not handled yet (need further investigation, probably need a pass for un-fuse/re-fuse)
+  a stage before the rasterizer computes each operation as written, so that two shaders that compute a position with
+  the same expression give the same depth (a depth prepass's); ContractOutsidePosition (airconv_context.cpp) frees
+  what the position, clip and cull distances do not depend on once the module is optimized. two versions of an
+  expression (mul+add in one shader, mad in another, e.g. SotTR) still round differently
   */
   if (ctx.shader_type == microsoft::D3D11_SB_COMPUTE_SHADER || ctx.shader_type == microsoft::D3D10_SB_PIXEL_SHADER) {
     FMF.setAllowContract();

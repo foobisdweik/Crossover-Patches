@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 114
+#define AIRCONV_VERSION 133
 
 #ifdef __cplusplus
 #include <string>
@@ -56,6 +56,9 @@ enum SM50_BINDING_INDEX: uint32_t {
      combiners (SM50_SHADING_RATE), then the shading rate image's bytes, a D3D12_SHADING_RATE for each tile */
   SM50_BINDING_INDEX_SHADING_RATE = SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES + 1,
   SM50_BINDING_INDEX_SHADING_RATE_IMAGE = SM50_BINDING_INDEX_SHADING_RATE + 1,
+  /* a tessellation pipeline's object and mesh stages: the device's tessellation templates (air_tessellation.metal's
+     tess_template), which every tessellated draw binds */
+  SM50_BINDING_INDEX_TESSELLATION_TEMPLATES = SM50_BINDING_INDEX_SHADING_RATE_IMAGE + 1,
 
   SM50_BINDING_INDEX_ROOT_ARGUMENTS = 0,
   SM50_BINDING_INDEX_STATIC_SAMPLERS = 1,
@@ -147,6 +150,10 @@ struct MTL_GEOMETRY_SHADER_REFLECTION {
      to, or 0 when the shader is not one. A layered shader can run inside the vertex function, with each D3D instance
      drawn as this many Metal instances (SM50_SHADER_GS_LAYERED, dxbc_converter_gs_layered.cpp) */
   uint32_t LayeredFaces;
+  /* the invocations a mesh threadgroup of the geometry pipeline runs, one a thread, where it rasterizes what the
+     shader emits as it is (neither conservative nor streaming output): as many as fit a Metal mesh, at least one.
+     SM50GeometryMeshInvocations gives a pipeline's */
+  uint32_t MeshInvocations;
 };
 
 struct MTL_POST_TESSELLATOR_REFLECTION {
@@ -169,6 +176,8 @@ struct MTL_PIXEL_SHADER_REFLECTION {
   uint32_t FineShading;
   /* the shader reads barycentrics (SV_Barycentrics) */
   uint32_t Barycentrics;
+  /* the shader reads SV_PrimitiveID */
+  uint32_t PrimitiveID;
   /* the shader outputs depth (SV_Depth, SV_DepthGreaterEqual or SV_DepthLessEqual) */
   uint32_t DepthOutput;
   /* the depth and stencil tests run before the shader ([earlydepthstencil]): its discards leave them done */
@@ -470,6 +479,10 @@ enum SM50_SHADER_METAL_VERSION {
    no 96-bit pixel format, so an R32G32B32 view is one of R32 texels, three to an element, marked by the count's top
    bit: a view has at most 2^27 elements (D3D11_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP) */
 #define SM50_TEXEL_BUFFER_METADATA_RGB32 (1u << 31)
+// in the low 32 bits of a texel buffer's metadata: Metal cannot create a texture buffer view on a placement sparse
+// buffer, so the descriptor stores this bit | WMTPixelFormat in the low half and shaders load/store through the
+// buffer's raw GPU address in padding[1]
+#define SM50_TEXEL_BUFFER_METADATA_SPARSE (1u << 31)
 // a texture's or texel buffer's metadata: its texture stands for an unbound one, and what it answers is dropped. the
 // bit is above every array length, W slice and element count the metadata holds
 #define SM50_TEXTURE_METADATA_UNBOUND (1ull << 62)
@@ -775,7 +788,7 @@ struct SM50_SHADER_GS_PASS_THROUGH_DATA {
 
 /* a geometry pipeline's object threadgroup takes a warp of the draw's vertices: as many whole input primitives as
    its threads, no more than a SIMD group's, and its payload hold. the payload has four words, then the vertices'
-   output registers, and nine words at its end (dxbc_converter_gs.cpp) */
+   output registers, and nine words at its end (dxbc_converter_gs.cpp), SM50_GEOMETRY_PAYLOAD_SIZE bytes at most */
 enum {
   SM50_GEOMETRY_PAYLOAD_SIZE = 16256,
   SM50_GEOMETRY_WARP_THREADS = 32,
@@ -785,11 +798,24 @@ struct SM50_GEOMETRY_WARP {
   uint32_t vertices;   /* how far on the next threadgroup starts */
   uint32_t primitives; /* whole primitives, each a mesh threadgroup; none when not one fits */
 };
+/* the most vertices an object threadgroup reads, of any primitive, from a vertex shader with `registers` output
+   registers */
+static inline uint32_t
+SM50GeometryWarpThreads(uint32_t registers) {
+  uint32_t room = (SM50_GEOMETRY_PAYLOAD_SIZE / 4 - 4 - 9) / (4 * (registers ? registers : 1));
+  return room < SM50_GEOMETRY_WARP_THREADS ? room : SM50_GEOMETRY_WARP_THREADS;
+}
+/* the bytes of the payload of a geometry pipeline whose vertex shader has `registers` output registers, the
+   pipeline's payload_memory_length: room for SM50GeometryWarpThreads vertices whatever the topology, rounded up to
+   16 bytes as Metal Shader Converter pads its payload, which also keeps the 64-bit words at its end aligned */
+static inline uint32_t
+SM50GeometryPayloadSize(uint32_t registers) {
+  return ((4 + SM50GeometryWarpThreads(registers) * 4 * registers + 9) * 4 + 15) & ~15u;
+}
 /* for input primitives of `per_primitive` vertices, from a vertex shader with `registers` output registers */
 static inline struct SM50_GEOMETRY_WARP
 SM50GeometryWarp(uint32_t per_primitive, bool strip, uint32_t registers) {
-  uint32_t room = (SM50_GEOMETRY_PAYLOAD_SIZE / 4 - 4 - 9) / (4 * (registers ? registers : 1));
-  uint32_t threads = room < SM50_GEOMETRY_WARP_THREADS ? room : SM50_GEOMETRY_WARP_THREADS;
+  uint32_t threads = SM50GeometryWarpThreads(registers);
   struct SM50_GEOMETRY_WARP warp = {0, 0, 0};
   if (threads < per_primitive)
     return warp;
@@ -804,6 +830,15 @@ SM50GeometryWarp(uint32_t per_primitive, bool strip, uint32_t registers) {
     warp.vertices = strip ? warp.primitives * 2 : warp.threads;
   }
   return warp;
+}
+
+/* the geometry shader invocations each mesh threadgroup of a geometry pipeline runs, one a thread, from the shader's
+   MeshInvocations: a conservative pipeline's and one that streams output run one each, as a mesh threadgroup after a
+   tessellator does (its threads are the domain stage's). a draw's mesh threadgroups have this many threads, and the
+   object stage starts one for each of that many of its primitives (rounded up), for each instance */
+static inline uint32_t
+SM50GeometryMeshInvocations(uint32_t mesh_invocations, bool conservative, bool stream_output) {
+  return conservative || stream_output || !mesh_invocations ? 1 : mesh_invocations;
 }
 
 /* the 64-bit counts a draw's shaders add to at SM50_BINDING_INDEX_PIPELINE_STATISTICS, in its words' order: a pixel

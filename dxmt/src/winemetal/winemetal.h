@@ -126,7 +126,7 @@ enum WMTResourceOptions : uint64_t {
   WMTResourceOptionCPUCacheModeWriteCombined = 1,
 };
 
-struct WMTMemoryPointer {
+struct __attribute__((aligned(8))) WMTMemoryPointer {
   void *ptr;
 #if defined(__i386__)
   uint32_t high_part;
@@ -160,7 +160,7 @@ struct WMTMemoryPointer {
 #endif
 };
 
-struct WMTConstMemoryPointer {
+struct __attribute__((aligned(8))) WMTConstMemoryPointer {
   const void *ptr;
 #if defined(__i386__)
   uint32_t high_part;
@@ -195,6 +195,13 @@ struct WMTConstMemoryPointer {
 
 STATIC_ASSERT(sizeof(WMTMemoryPointer) == 8);
 STATIC_ASSERT(sizeof(WMTConstMemoryPointer) == 8);
+#ifdef __cplusplus
+STATIC_ASSERT(alignof(WMTMemoryPointer) == 8);
+STATIC_ASSERT(alignof(WMTConstMemoryPointer) == 8);
+#else
+STATIC_ASSERT(_Alignof(struct WMTMemoryPointer) == 8);
+STATIC_ASSERT(_Alignof(struct WMTConstMemoryPointer) == 8);
+#endif
 
 struct WMTBufferInfo {
   uint64_t length;                 // in
@@ -510,6 +517,9 @@ enum WMTTextureUsage : uint32_t {
   WMTTextureUsageRenderTarget = 4,
   WMTTextureUsagePixelFormatView = 16,
   WMTTextureUsageShaderAtomic = 32,
+  // Mullion's own, never Metal's: the texture is made with lossy compression (MTLTextureCompressionTypeLossy), and
+  // the bit is taken off its usage (mullion::memory::Lossy decides where Metal takes it)
+  WMTTextureUsageLossyCompression = 128,
 };
 
 enum WMTTextureSwizzle : uint8_t {
@@ -642,7 +652,7 @@ struct WMTComputePipelineInfo {
   bool support_indirect_command_buffers;
   bool tgsize_is_multiple_of_sgwidth;
   uint32_t immutable_buffers;
-  uint8_t padding[4];
+  uint32_t max_total_threads_per_threadgroup;
 };
 
 WINEMETAL_API obj_handle_t MTLDevice_newComputePipelineState(
@@ -1224,6 +1234,9 @@ enum WMTBarrierScope : uint8_t {
   WMTBarrierScopeBuffers = 1,
   WMTBarrierScopeTextures = 2,
   WMTBarrierScopeRenderTargets = 4,
+  // Metal 4, a compute barrier: also what was written through another buffer over the same memory
+  // (MTL4VisibilityOptionResourceAlias). not a scope of Metal 3's, which is not given it
+  WMTBarrierScopeAliases = 8,
 };
 
 struct wmtcmd_compute_memory_barrier {
@@ -1314,6 +1327,9 @@ enum WMTRenderCommandType : uint16_t {
   WMTRenderCommandExecuteCommandsInBufferIndirect,
   WMTRenderCommandSetVertexBytes,
   WMTRenderCommandSetMeshBytes,
+  /* a draw of patches through Metal's tessellator (wmtcmd_render_draw_patches), on Metal 3 encoders only: Metal 4's
+     have no tessellator */
+  WMTRenderCommandDrawPatches,
 };
 
 struct wmtcmd_render_nop {
@@ -1446,6 +1462,18 @@ struct wmtcmd_render_draw {
   uint64_t vertex_count;
   uint32_t instance_count;
   uint32_t base_instance;
+};
+
+struct wmtcmd_render_draw_patches {
+  enum WMTRenderCommandType type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+  obj_handle_t factor_buffer;
+  uint64_t factor_buffer_offset;
+  uint32_t factor_instance_stride;
+  uint32_t control_points;
+  uint32_t patch_count;
+  uint32_t instance_count;
 };
 
 struct wmtcmd_render_draw_indirect {
@@ -1644,6 +1672,8 @@ struct wmtcmd_render_mullion_geometry_draw_indirect {
   // object threadgroup and instance at origins_offset + 8 x its index in dispatch_args_buffer
   uint32_t parts;
   uint64_t origins_offset;
+  // the threads of each mesh threadgroup (0 or 1: one), a geometry shader invocation each
+  uint32_t mesh_threads;
 };
 
 struct wmtcmd_render_mullion_geometry_draw_indexed_indirect {
@@ -1662,6 +1692,8 @@ struct wmtcmd_render_mullion_geometry_draw_indexed_indirect {
   // object threadgroup and instance at origins_offset + 8 x its index in dispatch_args_buffer
   uint32_t parts;
   uint64_t origins_offset;
+  // the threads of each mesh threadgroup (0 or 1: one), a geometry shader invocation each
+  uint32_t mesh_threads;
 };
 
 struct wmtcmd_render_fence_op {
@@ -1851,6 +1883,12 @@ struct WMTFXTemporalScalerInfo {
   // offsets of each frame (MTLFXTemporalScalerDescriptor.jitteredMotionVectorsEnabled, macOS 27): no scaler is made
   // where MetalFX lacks it
   bool jittered_motion_vectors;
+  // the format of a mask of how much each pixel takes of its current color over its history, from 0 to 1
+  // (reactiveMaskTextureEnabled, reactiveMaskTextureFormat); WMTPixelFormatInvalid for none
+  enum WMTPixelFormat reactive_mask_format;
+  // the motion vectors are at the output resolution (outputResolutionMotionVectorsEnabled, macOS 27): no scaler is
+  // made where MetalFX lacks it (WMTFXTemporalScalerSupport.output_resolution_motion_vectors)
+  bool output_resolution_motion_vectors;
 };
 
 struct WMTFXSpatialScalerInfo {
@@ -1876,11 +1914,22 @@ struct WMTFXTemporalScalerProps {
   float jitter_offset_x;
   float jitter_offset_y;
   float pre_exposure;
+  // where each input's content starts in its texture (MTLFXTemporalScalerBase colorContentOffsetX..., macOS 27): 0
+  // where MetalFX lacks them (WMTFXTemporalScalerSupport.content_offsets), which reads each from its texture's corner
+  uint32_t color_offset_x;
+  uint32_t color_offset_y;
+  uint32_t depth_offset_x;
+  uint32_t depth_offset_y;
+  uint32_t motion_offset_x;
+  uint32_t motion_offset_y;
+  uint32_t reactive_offset_x;
+  uint32_t reactive_offset_y;
 };
 
 WINEMETAL_API void MTLCommandBuffer_encodeTemporalScale(
     obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t depth,
-    obj_handle_t motion, obj_handle_t exposure, obj_handle_t fence, const struct WMTFXTemporalScalerProps *props
+    obj_handle_t motion, obj_handle_t exposure, obj_handle_t reactive, obj_handle_t fence,
+    const struct WMTFXTemporalScalerProps *props
 );
 
 WINEMETAL_API void MTLCommandBuffer_encodeSpatialScale(
@@ -1892,7 +1941,8 @@ WINEMETAL_API obj_handle_t MTLDevice_newTemporalScaler4(obj_handle_t device, con
 
 WINEMETAL_API void MTL4CommandBuffer_encodeTemporalScale(
     obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t depth,
-    obj_handle_t motion, obj_handle_t exposure, obj_handle_t fence, const struct WMTFXTemporalScalerProps *props
+    obj_handle_t motion, obj_handle_t exposure, obj_handle_t reactive, obj_handle_t fence,
+    const struct WMTFXTemporalScalerProps *props
 );
 
 /* MetalFX temporal denoised upscaling (MTLFXTemporalDenoisedScaler, macOS 26): a ray-traced frame's noisy color,
@@ -1948,6 +1998,62 @@ MTLCommandBuffer_encodeDenoisedScale(
     obj_handle_t cmdbuf, obj_handle_t scaler, const struct WMTFXDenoisedScaleArgs *args, bool metal4
 );
 
+/* MetalFX frame interpolation (MTLFXFrameInterpolator, macOS 27): the frame between the last one it was given, which
+ * it keeps, and `color`. Depth and motion are at the input size, color, UI and output at the output size. A UI format
+ * of WMTPixelFormatInvalid leaves the UI out */
+struct WMTFXFrameInterpolatorInfo {
+  enum WMTPixelFormat color_format;
+  enum WMTPixelFormat output_format;
+  enum WMTPixelFormat depth_format;
+  enum WMTPixelFormat motion_format;
+  enum WMTPixelFormat ui_format; /* optional */
+  uint32_t input_width;
+  uint32_t input_height;
+  uint32_t output_width;
+  uint32_t output_height;
+};
+
+/* 0 where the device has none; metal4: an interpolator Metal 4 command buffers encode */
+WINEMETAL_API obj_handle_t
+MTLDevice_newFrameInterpolator(obj_handle_t device, const struct WMTFXFrameInterpolatorInfo *info, bool metal4);
+
+struct WMTFXFrameInterpolateArgs {
+  obj_handle_t color;
+  obj_handle_t depth;
+  obj_handle_t motion;
+  obj_handle_t ui; /* optional */
+  obj_handle_t output;
+  obj_handle_t fence;
+  /* motion vectors times these are in pixels of the motion texture, pointing to where the pixel was */
+  float motion_vector_scale_x;
+  float motion_vector_scale_y;
+  float delta_time; /* seconds from the last frame to this one */
+  float near_plane;
+  float far_plane;
+  float field_of_view; /* vertical, in degrees */
+  float aspect_ratio;
+  float jitter_offset_x;
+  float jitter_offset_y;
+  bool reset;
+  bool depth_reversed;
+  bool ui_composited; /* the UI is in `color` too, and MetalFX takes it out */
+  /* the camera, as WMTFXDenoisedScaleArgs has it: MetalFX derives camera motion from it; identity is none */
+  float world_to_view[16];
+  float view_to_clip[16];
+  /* the depth's and motion's content, in their pixels: its size (0: all of the textures) and where it starts */
+  uint32_t content_width;
+  uint32_t content_height;
+  uint32_t depth_offset_x;
+  uint32_t depth_offset_y;
+  uint32_t motion_offset_x;
+  uint32_t motion_offset_y;
+};
+
+WINEMETAL_API void
+MTLCommandBuffer_encodeFrameInterpolation(
+    obj_handle_t cmdbuf, obj_handle_t interpolator, const struct WMTFXFrameInterpolateArgs *args, bool metal4
+);
+
 /* MetalFX for Metal 4 command buffers (MTL4FXSpatialScaler): 0 where the device has none */
 WINEMETAL_API obj_handle_t MTLDevice_newSpatialScaler4(obj_handle_t device, const struct WMTFXSpatialScalerInfo *info);
 
@@ -1978,6 +2084,19 @@ WINEMETAL_API bool MTLDevice_supportsFXTemporalScaler(obj_handle_t device);
 /* MetalFX temporal denoised upscaling, for Metal 4 command buffers or for Metal 3 ones */
 WINEMETAL_API bool MTLDevice_supportsFXDenoisedScaler(obj_handle_t device, bool metal4);
 
+/* what MetalFX's temporal scaler takes on the device: the range of output-to-input content scales a scaler can be
+ * made for (MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:, ...MaxScaleForDevice:) */
+struct WMTFXTemporalScalerSupport {
+  float input_content_min_scale;
+  float input_content_max_scale;
+  /* the inputs' content can start anywhere in their textures (WMTFXTemporalScalerProps color_offset_x..., macOS 27) */
+  bool content_offsets;
+  /* the scaler reads motion vectors at the output resolution (WMTFXTemporalScalerInfo, macOS 27) */
+  bool output_resolution_motion_vectors;
+};
+
+WINEMETAL_API void MTLDevice_temporalScalerSupport(obj_handle_t device, struct WMTFXTemporalScalerSupport *support);
+
 struct WMTLayerProps {
   obj_handle_t device;
   double contents_scale;
@@ -1997,12 +2116,13 @@ WINEMETAL_API void MetalLayer_setProps(obj_handle_t layer, const struct WMTLayer
 WINEMETAL_API void MetalLayer_getProps(obj_handle_t layer, struct WMTLayerProps *props);
 
 // where a window's client area is, for a Wine that does not say: its top-level window, the area within that
-// window's client area and that area's size, in the window system's pixels, and the primary screen's width in them
+// window's client area, the top-level client and outer window sizes, and the primary screen's size in Wine pixels
 struct WMTWindowPlacement {
   uint64_t top_level;
   int32_t x, y, width, height;
   int32_t top_level_width, top_level_height;
-  uint32_t screen_width;
+  int32_t window_width, window_height;
+  uint32_t screen_width, screen_height;
 };
 
 WINEMETAL_API obj_handle_t CreateMetalViewFromHWND(
@@ -2036,7 +2156,7 @@ enum WMTColorSpace : uint64_t {
 };
 
 #if !defined(WMT_COLORSPACE_IS_HDR)
-#define WMT_COLORSPACE_IS_HDR(x) x & 0b100
+#define WMT_COLORSPACE_IS_HDR(x) (((x) & 0b100) != 0)
 #endif
 
 WINEMETAL_API bool CGColorSpace_checkColorSpaceSupported(enum WMTColorSpace colorspace);
@@ -2202,6 +2322,10 @@ WINEMETAL_API void SharedEventListener_destroy(obj_handle_t shared_event_listene
 
 WINEMETAL_API void WMTGetOSVersion(uint64_t *major, uint64_t *minor, uint64_t *patch);
 
+// macOS's memory pressure (1 normal, 2 warning, 4 critical) and the bytes it can still give without paging: what a
+// budget that follows the system's memory reads (mullion_memory.hpp)
+WINEMETAL_API void WMTGetMemoryState(uint64_t *pressure, uint64_t *available);
+
 enum WMTMetalVersion : uint32_t {
   WMTMetal310 = 310,
   WMTMetal320 = 320,
@@ -2232,6 +2356,10 @@ WINEMETAL_API obj_handle_t CacheWriter_alloc_init(const char *path, uint64_t ver
 WINEMETAL_API void CacheWriter_set(obj_handle_t writer, const void *key, uint64_t key_length, obj_handle_t value);
 
 WINEMETAL_API bool WMTSetMetalShaderCachePath(const char *path);
+
+// removes the files in `stem`'s folder whose names start with its last part and not with `kept`'s: what other
+// versions of a store wrote. both are paths as CacheWriter_alloc_init takes them, in one folder
+WINEMETAL_API void WMTRemoveOtherVersions(const char *stem, const char *kept);
 
 WINEMETAL_API obj_handle_t MTLDevice_newSharedTexture(obj_handle_t device, struct WMTTextureInfo *info);
 
@@ -2405,6 +2533,9 @@ MTLResidencySet_removeAllocations(obj_handle_t residency_set, const obj_handle_t
 WINEMETAL_API void MTLResidencySet_removeAllAllocations(obj_handle_t residency_set);
 
 WINEMETAL_API void MTLResidencySet_commit(obj_handle_t residency_set);
+// makes the set's allocations resident now: macOS unwires GPU memory a while after the GPU goes idle, and the next
+// submission then waits for it to be wired again (mullion_heartbeat.hpp)
+WINEMETAL_API void MTLResidencySet_requestResidency(obj_handle_t residency_set);
 
 WINEMETAL_API void MTLCommandQueue_addResidencySet(obj_handle_t queue, obj_handle_t residency_set);
 
@@ -2637,6 +2768,8 @@ enum { WMTUnixSampledEncoder = 167, WMTUnixDiagWrite, WMTUnixDispatchDataBytes, 
        WMTUnixDeviceMaxThreadsPerThreadgroup, WMTUnixDeviceReport, WMTUnixTextureSparseTailHolds,
        WMTUnixDeviceSparseResidencyInTiles, WMTUnixDeviceNewSpecializedRenderPipeline,
        WMTUnixRequestNativeFullscreen, WMTUnixReadCacheFile, WMTUnixWriteCacheFile, WMTUnixBinaryArchiveAdd,
+       WMTUnixRemoveOtherVersions, WMTUnixGetMemoryState, WMTUnixResidencySetRequestResidency,
+       WMTUnixDeviceTemporalScalerSupport, WMTUnixDeviceNewFrameInterpolator, WMTUnixCommandBufferFrameInterpolate,
        WMTUnixCallCount };
 WINEMETAL_API obj_handle_t MTLCommandBuffer_sampledCommandEncoder(obj_handle_t cmdbuf, enum WMTSampledEncoder type,
                                                                   const struct WMTSampleBufferAttachmentInfo *samples,

@@ -22,6 +22,7 @@
 #include "dxbc_converter.hpp"
 #include "nt/dxbc_converter_base.hpp"
 #include "airconv_ray.h"
+#include "DXBCParser/BlobContainer.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/IR/Dominators.h"
@@ -723,6 +724,122 @@ lower_lib_handles(Module &M) {
   }
 }
 
+// Narrow purely constant-sourced scalar double expressions that only escape via fptrunc (e.g. unsuffixed HLSL float
+// literals selected/multiplied as double and immediately truncated to float, as in Spider-Man 2's
+// CS_RayTracingReflectionBlur). Genuine double-precision operations with runtime double inputs or non-fptrunc uses are
+// left untouched so read_dxil still refuses them.
+static void
+lower_constant_doubles(Module &M) {
+  auto is_narrowable_op = [](const llvm::Instruction &I) {
+    if (!I.getType()->isDoubleTy())
+      return false;
+    if (isa<SelectInst>(&I))
+      return true;
+    if (auto *U = dyn_cast<UnaryOperator>(&I))
+      return U->getOpcode() == llvm::Instruction::FNeg;
+    if (auto *B = dyn_cast<BinaryOperator>(&I)) {
+      switch (B->getOpcode()) {
+      case llvm::Instruction::FAdd:
+      case llvm::Instruction::FSub:
+      case llvm::Instruction::FMul:
+      case llvm::Instruction::FDiv:
+      case llvm::Instruction::FRem:
+        return true;
+      default:
+        return false;
+      }
+    }
+    return false;
+  };
+
+  Type *f32 = Type::getFloatTy(M.getContext());
+  for (auto &F : M) {
+    SmallPtrSet<llvm::Instruction *, 16> cand;
+    for (auto &I : instructions(F))
+      if (is_narrowable_op(I))
+        cand.insert(&I);
+    if (cand.empty())
+      continue;
+
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      SmallVector<llvm::Instruction *, 8> drop;
+      for (llvm::Instruction *I : cand) {
+        bool ok = true;
+        for (const Use &U : I->operands()) {
+          Value *V = U.get();
+          if (!V->getType()->isDoubleTy())
+            continue;
+          if (!isa<ConstantFP>(V) && !(isa<llvm::Instruction>(V) && cand.contains(cast<llvm::Instruction>(V)))) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          for (const User *Usr : I->users()) {
+            auto *UI = dyn_cast<llvm::Instruction>(Usr);
+            if (!UI || (!cand.contains(UI) && !isa<FPTruncInst>(UI))) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        if (!ok)
+          drop.push_back(I);
+      }
+      for (llvm::Instruction *I : drop) {
+        cand.erase(I);
+        changed = true;
+      }
+    }
+    if (cand.empty())
+      continue;
+
+    DenseMap<Value *, Value *> narrowed;
+    std::function<Value *(Value *)> lower = [&](Value *V) -> Value * {
+      if (auto it = narrowed.find(V); it != narrowed.end())
+        return it->second;
+      if (auto *C = dyn_cast<ConstantFP>(V)) {
+        Value *res = ConstantFP::get(f32, float(C->getValueAPF().convertToDouble()));
+        return narrowed[V] = res;
+      }
+      auto *I = cast<llvm::Instruction>(V);
+      IRBuilder<> ir(I);
+      if (auto *FPMO = dyn_cast<FPMathOperator>(I))
+        ir.setFastMathFlags(FPMO->getFastMathFlags());
+      Value *res = nullptr;
+      if (auto *Sel = dyn_cast<SelectInst>(I)) {
+        res = ir.CreateSelect(Sel->getCondition(), lower(Sel->getTrueValue()), lower(Sel->getFalseValue()));
+      } else if (auto *U = dyn_cast<UnaryOperator>(I)) {
+        res = ir.CreateFNeg(lower(U->getOperand(0)));
+      } else if (auto *B = dyn_cast<BinaryOperator>(I)) {
+        res = ir.CreateBinOp(B->getOpcode(), lower(B->getOperand(0)), lower(B->getOperand(1)));
+      }
+      return narrowed[V] = res;
+    };
+
+    SmallVector<llvm::Instruction *, 8> truncs;
+    for (auto &I : instructions(F)) {
+      if (auto *T = dyn_cast<FPTruncInst>(&I)) {
+        if (auto *Op = dyn_cast<llvm::Instruction>(T->getOperand(0)); Op && cand.contains(Op))
+          truncs.push_back(T);
+      }
+    }
+    for (llvm::Instruction *T : truncs) {
+      Value *f = lower(T->getOperand(0));
+      if (!T->getType()->isFloatTy())
+        f = IRBuilder<>(T).CreateFPTrunc(f, T->getType());
+      T->replaceAllUsesWith(f);
+      T->eraseFromParent();
+    }
+    for (llvm::Instruction *I : cand)
+      I->dropAllReferences();
+    for (llvm::Instruction *I : cand)
+      I->eraseFromParent();
+  }
+}
+
 Expected<std::unique_ptr<Module>>
 parse(const std::string &bitcode, LLVMContext &context) {
   auto module = parseBitcodeFile(MemoryBufferRef(bitcode, "dxil"), context);
@@ -730,6 +847,7 @@ parse(const std::string &bitcode, LLVMContext &context) {
     lower_lib_handles(**module);
     lower_bound_handles(**module);
     lower_heap_handles(**module);
+    lower_constant_doubles(**module);
   }
   return module;
 }
@@ -1004,12 +1122,26 @@ link_libraries(Module &M, StringRef entry, ArrayRef<SM50ShaderInternal *> librar
 
 } // namespace
 
+// the part holds DxilProgramHeader (version, size in words) and in it DxilBitcodeHeader (magic, version, the bitcode's
+// offset from it and its size), the program fits the part, the magic is 'DXIL' and the bitcode is nonempty and in the
+// part: what DirectXShaderCompiler takes (DxilContainer.h, IsValidDxilProgramHeader, IsValidDxilBitcodeHeader)
+bool
+dxil_program_valid(const void *part, size_t size) {
+  constexpr size_t program_header = 2 * sizeof(uint32_t), bitcode_header = 4 * sizeof(uint32_t);
+  uint32_t header[6];
+  if (!part || size < program_header + bitcode_header)
+    return false;
+  memcpy(header, part, sizeof(header));
+  uint64_t program = uint64_t(header[1]) * sizeof(uint32_t), offset = header[4], bytes = header[5];
+  return program <= size && header[2] == microsoft::DXBC_DXIL && bytes && program_header + offset + bytes <= size;
+}
+
 llvm::Error
 read_dxil(
     const void *part, SM50ShaderInternal *shader, CSignatureParser &inputParser, CSignatureParser5 &outputParser,
     CSignatureParser &patchParser
 ) {
-  // DxilProgramHeader: version, size, then DxilBitcodeHeader: magic, version, offset, size
+  // DxilProgramHeader: version, size, then DxilBitcodeHeader: magic, version, offset, size (dxil_program_valid)
   auto header = (const uint32_t *)part;
   shader->shader_type = (D3D10_SB_TOKENIZED_PROGRAM_TYPE)(header[0] >> 16);
   // a mesh or amplification shader has no DXBC counterpart: its stage is built here (convert_dxil_mesh_stage)
@@ -1288,8 +1420,8 @@ read_dxil(
   };
   bool compute = shader->shader_type == D3D11_SB_COMPUTE_SHADER;
   if (shader->shader_type != D3D10_SB_VERTEX_SHADER &&
-      (used({WaveIsFirstLane, WaveGetLaneIndex, WaveGetLaneCount, WavePrefixOp, WaveMultiPrefixOp,
-             WaveMultiPrefixBitCount}) ||
+      (used({WaveIsFirstLane, WaveGetLaneIndex, WaveGetLaneCount, WavePrefixOp, WavePrefixBitCount,
+             WaveMultiPrefixOp, WaveMultiPrefixBitCount}) ||
        (compute && used({DerivFineX, DerivFineY})) ||
        (!feedback_merge_skipped() &&
         used({WriteSamplerFeedback, WriteSamplerFeedbackBias, WriteSamplerFeedbackLevel, WriteSamplerFeedbackGrad})))) {
@@ -1349,10 +1481,16 @@ read_dxil(
     outputs(entry.output, *outputParser.Signature(0), shader->mesh_outputs[0]);
     outputs(entry.patch, patchParser, shader->mesh_outputs[1]);
   }
-  // kDxilWaveSizeTag, a number or (DXIL 1.8) a tuple starting with it
+  // kDxilWaveSizeTag, a number or (DXIL 1.8) a tuple starting with it; kDxilRangedWaveSizeTag (SM 6.8), a tuple of the
+  // least, the most (0: the least alone) and the preferred size, which is a hint (DxilMetadataHelper.h)
   if (auto size = tag(entry.properties, 11)) {
     auto tuple = dyn_cast<MDNode>(size->get());
-    info.wave_size = md_uint(tuple ? tuple->getOperand(0) : *size);
+    info.wave_size = info.wave_size_max = md_uint(tuple ? tuple->getOperand(0) : *size);
+  }
+  if (auto size = tag(entry.properties, 23)) {
+    auto range = cast<MDNode>(size->get());
+    info.wave_size = md_uint(range->getOperand(0));
+    info.wave_size_max = std::max<uint32_t>(info.wave_size, range->getNumOperands() > 1 ? md_uint(range->getOperand(1)) : 0);
   }
   // SM 6.6 quads: in groups with even X and Y, 2x2 blocks of thread IDs. Metal's are four consecutive threads, which
   // other groups' quads already are, so these groups' IDs are derived from the flattened one and the group's
@@ -1435,11 +1573,17 @@ convert_dxil(
     SM50ShaderInternal *shader, context &ctx, const std::string &function, llvm::BasicBlock *epilogue,
     std::unique_ptr<llvm::Module> linked, ShaderInfo *linked_info
 ) {
-  // a required wave size runs only on a GPU whose SIMD groups have it (SM 6.6)
-  auto wave_size = shader->shader_info.wave_size;
-  if (wave_size && ctx.simd_width && wave_size != ctx.simd_width)
+  // a required wave size runs only on a GPU whose SIMD groups have it (SM 6.6), a range only on one whose size is in
+  // it (SM 6.8: "the shader is compiled for and will only run with a wave size in this range")
+  auto &waves = shader->shader_info;
+  if (waves.wave_size && ctx.simd_width && (ctx.simd_width < waves.wave_size || ctx.simd_width > waves.wave_size_max))
     return make_error<UnsupportedFeature>(
-        std::format("the shader needs waves of {} lanes, and this GPU's have {}", wave_size, ctx.simd_width)
+        waves.wave_size == waves.wave_size_max
+            ? std::format("the shader needs waves of {} lanes, and this GPU's have {}", waves.wave_size, ctx.simd_width)
+            : std::format(
+                  "the shader needs waves of {} to {} lanes, and this GPU's have {}", waves.wave_size, waves.wave_size_max,
+                  ctx.simd_width
+              )
     );
   auto module = linked ? Expected<std::unique_ptr<Module>>(std::move(linked)) : parse(shader->dxil, ctx.llvm);
   if (!module)
@@ -1539,7 +1683,8 @@ convert_dxil(
   // a * 0), and D3D's shaders compute with both (D3D11.3 3.1.1, 3.1.2: NaN and infinity propagate). so a comparison
   // carries no flag, and no other operation assumes its operands or result are neither. a stage before the
   // rasterizer also keeps each operation as written, as a DXBC shader's do (Converter::UseFastMath): two shaders
-  // that compute a position with the same expression then give the same depth, whatever else each one does
+  // that compute a position with the same expression then give the same depth, whatever else each one does. what the
+  // position does not depend on is freed again once the module is optimized (ContractOutsidePosition)
   if (start) {
     bool as_written = ctx.shader_type != D3D10_SB_PIXEL_SHADER && ctx.shader_type != D3D11_SB_COMPUTE_SHADER &&
                       ctx.shader_type != kShaderLibrary;
@@ -2138,15 +2283,17 @@ convert_dxil(
     );
     return ir.CreateGEP(ty, file.ptr_int4, index);
   };
-  auto sample = [&](CallInst *call, Handle &tex, Handle &smp, unsigned coord_first) {
+  // `slots`: the call's coordinate operands from `coord_first`, four for samples, gathers and feedback writes, three for
+  // CalculateLOD, whose next operand is its clamped flag (DXIL.rst); an array index follows the logical coordinates
+  auto sample = [&](CallInst *call, Handle &tex, Handle &smp, unsigned coord_first, unsigned slots = 4) {
     auto &info = llvm::air::AIRBuilder::getTextureInfo(tex.texture->Logical);
     auto logical = count(air.getTextureSampleCoordType(Texture{.kind = tex.texture->Logical}));
     auto ty = air.getTextureSampleCoordType(tex.texture->Texture);
-    auto array = arg(call, coord_first + logical);
+    auto array = logical < slots ? arg(call, coord_first + logical) : nullptr;
     return std::tuple{
         tex.texture->Texture,
         vec(call, coord_first, logical, ty),
-        defined(array) ? dxbc.ClampArrayIndex(array, tex.texture->Metadata) : nullptr,
+        array && defined(array) ? dxbc.ClampArrayIndex(array, tex.texture->Metadata) : nullptr,
         info.is_cube ? smp.sampler->CubeSamplerHandle : smp.sampler->SamplerHandle,
         dxbc.DecodeSamplerBias(smp.sampler->Metadata),
         logical,
@@ -2291,12 +2438,17 @@ convert_dxil(
       types.push_back(a->getType());
     return ir.CreateCall(ctx.module.getOrInsertFunction(fn, FunctionType::get(ret, types, false), convergent), args);
   };
+  // the lanes whose condition holds; a ballot's name has no sign, as Apple's compiler writes it, and Apple's verifier
+  // refuses air.simd_ballot.u.i64
+  auto lanes_where = [&](Value *condition) {
+    return simd("simd_ballot", ir.getInt64Ty(), {condition}, ir.getInt64Ty(), Signedness::DontCare);
+  };
   // "The bits corresponding to inactive or helper lanes will be zero" (DXC Wave Intrinsics); not every GPU's ballot
   // leaves helpers out
   auto ballot = [&](Value *condition) {
-    if (ctx.shader_type == D3D10_SB_PIXEL_SHADER)
+    if (ctx.shader_type == D3D10_SB_PIXEL_SHADER && !helper_waves)
       condition = ir.CreateAnd(condition, ir.CreateNot(simd("simd_is_helper_thread", ir.getInt1Ty(), {})));
-    return simd("simd_ballot", ir.getInt64Ty(), {condition}, ir.getInt64Ty());
+    return lanes_where(condition);
   };
   auto i16 = [&](Value *v) { return ir.CreateTrunc(v, ir.getInt16Ty()); };
   // a function that moves `v` between lanes (shuffle, broadcast): bools travel as 32 bits, 64-bit values as halves
@@ -2437,17 +2589,14 @@ convert_dxil(
     auto i64 = ir.getInt64Ty();
     Value *key = ir.CreateLShr(ir.CreatePtrToInt(ptr, i64), 3);
     if (ptr->getType()->getPointerAddressSpace() != (unsigned)air::AddressSpace::threadgroup) {
-      // by its halves, whose loads and stores are atomic and so never stale (CreateDeviceCoherentLoad): a stale read
-      // under the lock would lose another thread's step
+      // Read and write each half atomically: a stale read under the lock would lose another thread's step.
       auto i32 = ir.getInt32Ty();
       auto half = [=, &ir](unsigned i) {
         return ir.CreateConstGEP1_32(i32, ir.CreateBitCast(ptr, i32->getPointerTo(ptr->getType()->getPointerAddressSpace())), i);
       };
-      // without 64-bit atomics (Apple7), the GPU's compiler fails on a word built from two atomic loads, and reads
-      // each half with an atomic OR of 0 instead
+      // Apple7/8 compilers fail on a 64-bit word built from two atomic loads. Native min/max64 support
+      // does not avoid this failure; read each half with an atomic OR of 0 in the emulated path.
       auto read_half = [=, &ir, &air](unsigned i) -> Value * {
-        if (air.HasAtomicMinMax64())
-          return air.CreateDeviceCoherentLoad(i32, half(i));
         return air.CreateAtomicRMW(AtomicRMWInst::Or, half(i), ir.getInt32(0));
       };
       return {key, llvm::air::MemFlags::Device,
@@ -2697,12 +2846,16 @@ convert_dxil(
     Value *ret = nullptr;
     auto a = [&](unsigned i) { return arg(call, i); };
     // Metal's SIMD-group functions take every active lane, a helper's too: where D3D leaves helpers out, they skip
-    // the operation, and get zero for its undefined result. WaveReadLaneFirst they take part in (below)
+    // the operation, and get zero for its undefined result. WaveReadLaneFirst they take part in (below); ballot-based
+    // ops already mask helpers out inside ballot()
     llvm::BasicBlock *skipped = nullptr;
-    if (ctx.shader_type == D3D10_SB_PIXEL_SHADER && !helper_waves &&
+    auto uses_ballot = op == WaveIsFirstLane || op == WaveAnyTrue || op == WaveAllTrue || op == WaveActiveAllEqual ||
+                       op == WaveActiveBallot || op == WaveAllBitCount || op == WavePrefixBitCount ||
+                       op == WaveMultiPrefixBitCount;
+    if (ctx.shader_type == D3D10_SB_PIXEL_SHADER && !helper_waves && !uses_ballot &&
         ((op >= WaveIsFirstLane && op <= WavePrefixOp && op != WaveGetLaneIndex && op != WaveGetLaneCount &&
           op != WaveReadLaneFirst) ||
-         op == WaveAllBitCount || op == WavePrefixBitCount || (op >= WaveMatch && op <= WaveMultiPrefixBitCount))) {
+         (op >= WaveMatch && op <= WaveMultiPrefixBitCount))) {
       skipped = ir.GetInsertBlock();
       auto join = SplitBlock(skipped, call);
       auto lanes = llvm::BasicBlock::Create(ctx.llvm, "wave_op", ctx.function, join);
@@ -2841,7 +2994,7 @@ convert_dxil(
       auto ctz = ctx.module.getOrInsertFunction(
           "air.ctz.i64", FunctionType::get(ir.getInt64Ty(), {ir.getInt64Ty(), ir.getInt1Ty()}, false)
       );
-      auto first = ctx.shader_type == D3D10_SB_PIXEL_SHADER
+      auto first = ctx.shader_type == D3D10_SB_PIXEL_SHADER && !helper_waves
                        ? move("simd_shuffle", a(1), {i16(ir.CreateCall(ctz, {ballot(ir.getTrue()), ir.getFalse()}))})
                        : move("simd_broadcast_first", a(1), {});
       auto equal = a(1)->getType()->isFPOrFPVectorTy() ? ir.CreateFCmpOEQ(a(1), first) : ir.CreateICmpEQ(a(1), first);
@@ -2880,8 +3033,8 @@ convert_dxil(
             "air.ctz.i64", FunctionType::get(ir.getInt64Ty(), {ir.getInt64Ty(), ir.getInt1Ty()}, false)
         );
         auto helper = simd("simd_is_helper_thread", ir.getInt1Ty(), {});
-        auto real = simd("simd_ballot", ir.getInt64Ty(), {ir.CreateNot(helper)}, ir.getInt64Ty());
-        auto active = simd("simd_ballot", ir.getInt64Ty(), {ir.getTrue()}, ir.getInt64Ty());
+        auto real = lanes_where(ir.CreateNot(helper));
+        auto active = lanes_where(ir.getTrue());
         auto lanes = ir.CreateSelect(ir.CreateICmpNE(real, ir.getInt64(0)), real, active);
         ret = move("simd_shuffle", a(1), {i16(ir.CreateCall(ctz, {lanes, ir.getFalse()}))});
       } else
@@ -2984,10 +3137,13 @@ convert_dxil(
     }
     case WaveAllBitCount:
     case WavePrefixBitCount: {
-      auto one = ir.CreateZExt(a(1), ir.getInt32Ty());
-      ret = simd(
-          op == WaveAllBitCount ? "simd_sum" : "simd_prefix_exclusive_sum", ir.getInt32Ty(), {one}, ir.getInt32Ty()
-      );
+      auto set = ballot(a(1));
+      if (op == WavePrefixBitCount) {
+        auto before =
+            ir.CreateSub(ir.CreateShl(ir.getInt64(1), ir.CreateZExt(lane_index(), ir.getInt64Ty())), ir.getInt64(1));
+        set = ir.CreateAnd(set, before);
+      }
+      ret = ir.CreateTrunc(air.CreateIntUnOp(llvm::air::AIRBuilder::popcount, set), ir.getInt32Ty());
       break;
     }
     case StoreOutput: {
@@ -3417,7 +3573,79 @@ convert_dxil(
       if (feedback)
         mask |= op == RawBufferLoad ? constant(a(4)) : (mask & kMaskAll ? 0 : kMaskAll);
       Value *residency = ir.getInt32(0);
+      auto space = b.Pointer->getType()->getPointerAddressSpace();
+      uint32_t unit_bytes = unit->getBitWidth() / 8, stride = b.StructureStride;
+      auto read = mask & kMaskAll;
+      uint32_t unit_mask = 0;
+      for (unsigned i = 0; i < 4; i++)
+        if (read & (1u << i))
+          unit_mask |= llvm::maskTrailingOnes<uint32_t>(parts) << (i * parts);
+      unsigned first_unit = unit_mask ? std::countr_zero(unit_mask) : 0;
+      unsigned last_unit = unit_mask ? llvm::Log2_32(unit_mask) : 0;
+      unsigned span_units = unit_mask ? (last_unit - first_unit + 1) : 0;
+      bool contiguous_vec = !b.GlobalCoherent && !feedback && space != 3 && span_units >= 2 &&
+                            unit_mask == (llvm::maskTrailingOnes<uint32_t>(span_units) << first_unit);
+      auto emit_vec_load = [&](Value *base) {
+        Value *loaded_units[8] = {};
+        for (unsigned off = 0; off < span_units;) {
+          unsigned chunk = std::min(span_units - off, 4u);
+          auto ptr = unit_ptr(b, unit, ir.CreateAdd(base, ir.getInt64(first_unit + off)), true);
+          if (chunk == 1) {
+            loaded_units[off] = ir.CreateAlignedLoad(unit, ptr, Align(unit_bytes));
+          } else {
+            auto vty = FixedVectorType::get(unit, chunk);
+            auto vec = ir.CreateAlignedLoad(vty, ir.CreatePointerCast(ptr, vty->getPointerTo(space)), Align(unit_bytes));
+            for (unsigned c = 0; c < chunk; c++)
+              loaded_units[off + c] = ir.CreateExtractElement(vec, c);
+          }
+          off += chunk;
+        }
+        Value *v = UndefValue::get(FixedVectorType::get(element, 4));
+        for (unsigned i = 0; i < 4; i++) {
+          if (!(read & (1u << i)))
+            continue;
+          unsigned u0 = i * parts - first_unit;
+          Value *val = nullptr;
+          if (parts == 1) {
+            val = loaded_units[u0];
+          } else {
+            val = ir.CreateOr(
+                ir.CreateZExt(loaded_units[u0], element),
+                ir.CreateShl(ir.CreateZExt(loaded_units[u0 + 1], element), unit->getBitWidth())
+            );
+          }
+          v = ir.CreateInsertElement(v, val, i);
+        }
+        return v;
+      };
+      auto emit_vec_store = [&](Value *base) {
+        Value *store_units[8] = {};
+        for (unsigned i = 0; i < 4; i++) {
+          if (!(read & (1u << i)))
+            continue;
+          auto x = ir.CreateBitCast(a(4 + i), element);
+          unsigned u0 = i * parts - first_unit;
+          for (unsigned part = 0; part < parts; part++)
+            store_units[u0 + part] = ir.CreateTrunc(ir.CreateLShr(x, part * unit->getBitWidth()), unit);
+        }
+        for (unsigned off = 0; off < span_units;) {
+          unsigned chunk = std::min(span_units - off, 4u);
+          auto ptr = unit_ptr(b, unit, ir.CreateAdd(base, ir.getInt64(first_unit + off)), true);
+          if (chunk == 1) {
+            ir.CreateAlignedStore(store_units[off], ptr, Align(unit_bytes));
+          } else {
+            auto vty = FixedVectorType::get(unit, chunk);
+            Value *vec = UndefValue::get(vty);
+            for (unsigned c = 0; c < chunk; c++)
+              vec = ir.CreateInsertElement(vec, store_units[off + c], c);
+            ir.CreateAlignedStore(vec, ir.CreatePointerCast(ptr, vty->getPointerTo(space)), Align(unit_bytes));
+          }
+          off += chunk;
+        }
+      };
       auto units = [&](Value *base, bool inside) {
+        if (!store && (inside || !b.Bounds()) && contiguous_vec)
+          return emit_vec_load(base);
         Value *v = UndefValue::get(FixedVectorType::get(element, 4));
         for (unsigned i = 0; i < 4; i++) {
           if (!(mask & (1u << i)))
@@ -3445,20 +3673,91 @@ convert_dxil(
         }
         return v;
       };
-      auto read = mask & kMaskAll, last = llvm::Log2_32(read) * parts + parts - 1;
-      // a structured load that a constant offset keeps inside its element is inside a bounded view where its element is
-      // (an offset past the element is undefined, D3D11.3 22.4.12): one compare of the element index for every unit,
+      auto last = llvm::Log2_32(read) * parts + parts - 1;
+      // a structured access that a constant offset keeps inside its element is inside a bounded view where its element
+      // is (an offset past the element is undefined, D3D11.3 22.4.12): one compare of the element index for every unit,
       // and the address in 32 bits, which an element below the count of a view of 32-bit length keeps from wrapping.
       // a view without bounds may pass 4 GB and keeps the 64-bit address
       auto inner = dyn_cast<ConstantInt>(a(3));
-      uint32_t unit_bytes = unit->getBitWidth() / 8, stride = b.StructureStride;
-      if (!store && !feedback && read && stride && inner && b.Bounds() &&
+      if (!feedback && read && stride && inner && b.Bounds() &&
           inner->getZExtValue() + (last + 1) * unit_bytes <= stride) {
         auto at = ir.CreateUDiv(ir.CreateAdd(ir.CreateMul(a(2), ir.getInt32(stride)), inner), ir.getInt32(unit_bytes));
         auto within =
             ir.CreateICmpULT(a(2), ir.CreateUDiv(dxbc.DecodeRawBufferByteLength(b.Metadata), ir.getInt32(stride)));
-        auto v = units(ir.CreateZExt(ir.CreateSelect(within, at, ir.getInt32(0)), ir.getInt64Ty()), true);
-        ret = to_struct(ty, ir.CreateSelect(within, v, Constant::getNullValue(v->getType())), residency);
+        if (!store) {
+          auto v = units(ir.CreateZExt(ir.CreateSelect(within, at, ir.getInt32(0)), ir.getInt64Ty()), true);
+          ret = to_struct(ty, ir.CreateSelect(within, v, Constant::getNullValue(v->getType())), residency);
+          break;
+        }
+        if (contiguous_vec) {
+          auto head = ir.GetInsertBlock();
+          auto join = SplitBlock(head, call);
+          auto body = llvm::BasicBlock::Create(ctx.llvm, "store_vec", ctx.function, join);
+          head->getTerminator()->eraseFromParent();
+          ir.SetInsertPoint(head);
+          ir.CreateCondBr(within, body, join);
+          ir.SetInsertPoint(body);
+          emit_vec_store(ir.CreateZExt(at, ir.getInt64Ty()));
+          ir.CreateBr(join);
+          ir.SetInsertPoint(call);
+          break;
+        }
+      }
+      if (store && contiguous_vec) {
+        if (!b.Bounds()) {
+          emit_vec_store(base);
+          break;
+        }
+        if (!stride) {
+          // fast-path: single vector store when all units are in bounds, scalar partial-OOB fallback at buffer end
+          auto raw_base = ir.CreateAnd(base, ir.getInt64(UINT32_MAX / unit_bytes));
+          auto total_units = ir.CreateUDiv(dxbc.DecodeRawBufferByteLength(b.Metadata), ir.getInt32(unit_bytes));
+          auto all_in = ir.CreateICmpULE(
+              ir.CreateAdd(raw_base, ir.getInt64(first_unit + span_units)), ir.CreateZExt(total_units, ir.getInt64Ty())
+          );
+          auto head = ir.GetInsertBlock();
+          auto join = SplitBlock(head, call);
+          auto fast = llvm::BasicBlock::Create(ctx.llvm, "store_vec", ctx.function, join);
+          auto slow = llvm::BasicBlock::Create(ctx.llvm, "store_oob", ctx.function, join);
+          head->getTerminator()->eraseFromParent();
+          ir.SetInsertPoint(head);
+          ir.CreateCondBr(all_in, fast, slow);
+          ir.SetInsertPoint(fast);
+          emit_vec_store(raw_base);
+          ir.CreateBr(join);
+          ir.SetInsertPoint(slow);
+          units(base, false);
+          ir.CreateBr(join);
+          ir.SetInsertPoint(call);
+          break;
+        }
+      }
+      if (!store && b.Bounds() && !stride && contiguous_vec) {
+        auto raw_base = ir.CreateAnd(base, ir.getInt64(UINT32_MAX / unit_bytes));
+        auto total_units = ir.CreateUDiv(dxbc.DecodeRawBufferByteLength(b.Metadata), ir.getInt32(unit_bytes));
+        auto all_in = ir.CreateICmpULE(
+            ir.CreateAdd(raw_base, ir.getInt64(first_unit + span_units)), ir.CreateZExt(total_units, ir.getInt64Ty())
+        );
+        auto head = ir.GetInsertBlock();
+        auto join = SplitBlock(head, call);
+        auto fast = llvm::BasicBlock::Create(ctx.llvm, "load_vec", ctx.function, join);
+        auto slow = llvm::BasicBlock::Create(ctx.llvm, "load_oob", ctx.function, join);
+        head->getTerminator()->eraseFromParent();
+        ir.SetInsertPoint(head);
+        ir.CreateCondBr(all_in, fast, slow);
+        ir.SetInsertPoint(fast);
+        auto fast_v = emit_vec_load(raw_base);
+        auto fast_end = ir.GetInsertBlock();
+        ir.CreateBr(join);
+        ir.SetInsertPoint(slow);
+        auto slow_v = units(base, false);
+        auto slow_end = ir.GetInsertBlock();
+        ir.CreateBr(join);
+        ir.SetInsertPoint(call);
+        auto phi = ir.CreatePHI(fast_v->getType(), 2);
+        phi->addIncoming(fast_v, fast_end);
+        phi->addIncoming(slow_v, slow_end);
+        ret = to_struct(ty, phi, residency);
         break;
       }
       // one bound for a load of several units where its last unit is inside
@@ -3507,7 +3806,7 @@ convert_dxil(
     }
     case CalculateLOD: {
       auto &tex = handles[a(1)];
-      auto [texture, coord, array, sampler, bias, logical, coord_ty] = sample(call, tex, handles[a(2)], 3);
+      auto [texture, coord, array, sampler, bias, logical, coord_ty] = sample(call, tex, handles[a(2)], 3, 3);
       auto is_cube = llvm::air::AIRBuilder::getTextureInfo(tex.texture->Logical).is_cube;
       auto [clamped, unclamped] = dxbc.CalculateLOD(
           *tex.texture, sampler, handles[a(2)].sampler->Metadata, coord,
@@ -3710,7 +4009,7 @@ convert_dxil(
         ir.SetInsertPoint(loop);
         auto pending = ir.CreatePHI(ir.getInt1Ty(), 2);
         pending->addIncoming(first, head);
-        auto lanes = simd("simd_ballot", ir.getInt64Ty(), {pending}, ir.getInt64Ty());
+        auto lanes = lanes_where(pending);
         ir.CreateCondBr(ir.CreateICmpNE(lanes, ir.getInt64(0)), turn, rest);
         ir.SetInsertPoint(turn);
         auto leader = ir.CreateTrunc(ir.CreateCall(ctz, {lanes, ir.getFalse()}), ir.getInt32Ty());
@@ -3953,12 +4252,30 @@ convert_dxil(
       break;
     }
     case BufferUpdateCounter: {
-      // IncrementCounter returns the value before, DecrementCounter the value after
+      // IncrementCounter returns the value before, DecrementCounter the value after.
+      // Guard against null counter pointers (e.g. UAV created without a counter resource): return 0 without faulting.
       auto &h = handles[a(1)];
+      if (!h.counter) {
+        ret = ir.getInt32(0);
+        break;
+      }
       bool increment = cast<ConstantInt>(a(2))->getSExtValue() > 0;
-      auto old =
-          air.CreateAtomicRMW(increment ? AtomicRMWInst::Add : AtomicRMWInst::Sub, h.counter->Pointer, ir.getInt32(1));
-      ret = increment ? old : ir.CreateSub(old, ir.getInt32(1));
+      auto *ptr = h.counter->Pointer;
+      auto *orig_bb = ir.GetInsertBlock();
+      auto *merge_bb = SplitBlock(orig_bb, call);
+      auto *then_bb = llvm::BasicBlock::Create(ctx.llvm, "", ctx.function, merge_bb);
+      orig_bb->getTerminator()->eraseFromParent();
+      ir.SetInsertPoint(orig_bb);
+      ir.CreateCondBr(ir.CreateIsNotNull(ptr), then_bb, merge_bb);
+      ir.SetInsertPoint(then_bb);
+      auto *old =
+          air.CreateAtomicRMW(increment ? AtomicRMWInst::Add : AtomicRMWInst::Sub, ptr, ir.getInt32(1));
+      auto *updated = increment ? old : ir.CreateSub(old, ir.getInt32(1));
+      ir.CreateBr(merge_bb);
+      auto *phi = PHINode::Create(ir.getInt32Ty(), 2, "", &merge_bb->front());
+      phi->addIncoming(ir.getInt32(0), orig_bb);
+      phi->addIncoming(updated, then_bb);
+      ret = phi;
       break;
     }
     case ThreadId:
@@ -4237,22 +4554,32 @@ convert_dxil(
       break;
     }
     case Dot2AddHalf: {
+      // Complete the dot product before accumulating into acc (SM 6.4 dot2add: acc + (a.x * b.x + a.y * b.y)).
       auto f = [&](unsigned i) { return ir.CreateFPExt(a(i), ir.getFloatTy()); };
-      ret = air.CreateFMA(f(3), f(5), air.CreateFMA(f(2), f(4), a(1)));
+      ret = ir.CreateFAdd(a(1), air.CreateFMA(f(3), f(5), ir.CreateFMul(f(2), f(4))));
       break;
     }
     case Dot4AddI8Packed:
     case Dot4AddU8Packed: {
-      auto bytes = [&](Value *v) {
-        auto b = ir.CreateBitCast(v, FixedVectorType::get(ir.getInt8Ty(), 4));
-        auto wide = FixedVectorType::get(ir.getInt32Ty(), 4);
-        return op == Dot4AddI8Packed ? ir.CreateSExt(b, wide) : ir.CreateZExt(b, wide);
+      // bytes 0 and 2, then 1 and 3, as the halves of one word of two 16-bit values: Apple GPUs multiply those at
+      // about twice the rate of bytes widened to 32 bits one by one. a signed byte is (u ^ 0x80) - 0x80 in its half
+      bool is_signed = op == Dot4AddI8Packed;
+      auto halves = [&](Value *v, unsigned shift) {
+        Value *w = ir.CreateAnd(ir.CreateLShr(v, shift), 0x00ff00ff);
+        auto h = ir.CreateBitCast(is_signed ? ir.CreateXor(w, 0x00800080) : w, FixedVectorType::get(ir.getInt16Ty(), 2));
+        return is_signed ? ir.CreateSub(h, ConstantInt::get(h->getType(), 0x80)) : h;
       };
-      // summed lane by lane: Metal's compiler service crashes on llvm.vector.reduce.add
-      auto products = ir.CreateMul(bytes(a(2)), bytes(a(3)));
+      // summed lane by lane: Metal's compiler service crashes on llvm.vector.reduce.add. the sum wraps; a product of
+      // two bytes fits 16 bits
       ret = a(1);
-      for (unsigned i = 0; i < 4; i++)
-        ret = ir.CreateAdd(ret, ir.CreateExtractElement(products, i));
+      for (unsigned shift : {0u, 8u}) {
+        auto prod = ir.CreateMul(halves(a(2), shift), halves(a(3), shift), "", !is_signed, true);
+        for (unsigned i = 0; i < 2; i++) {
+          auto e = ir.CreateExtractElement(prod, i);
+          auto w = is_signed ? ir.CreateSExt(e, ir.getInt32Ty()) : ir.CreateZExt(e, ir.getInt32Ty());
+          ret = ir.CreateAdd(ret, w);
+        }
+      }
       break;
     }
     case Pack4x8: {
@@ -4892,7 +5219,6 @@ convert_dxil_mesh_stage(
         conservative ? triangles : pShaderInternal->mesh_max_primitives,
         pShaderInternal->mesh_lines ? air::MeshOutputTopology::Line : air::MeshOutputTopology::Triangle
     });
-    func_signature.UseMaxMeshWorkgroupSize(threads[0] * threads[1] * threads[2]);
     uint32_t clip_distances = 0, cull_distances = 0;
     bool culled = false;
     for (bool primitive : {false, true}) {
@@ -4968,10 +5294,11 @@ convert_dxil_mesh_stage(
       cm.at = cm.registers[0].size();
       define_conservative_varyings(func_signature, cm.at, cm.barycentrics);
     }
-  } else {
+  } else
     func_signature.DefineInput(air::InputMeshGridProperties{});
-    func_signature.UseMaxWorkgroupSize(threads[0] * threads[1] * threads[2]);
-  }
+  // the threads of a threadgroup, which a draw dispatches (mesh_threads, object_threads); air.max_mesh_work_groups is
+  // an object function's grid limit, and Apple's verifier calls a mesh function with it corrupt
+  func_signature.UseMaxWorkgroupSize(threads[0] * threads[1] * threads[2]);
 
   uint32_t viewports_idx = 0;
   if (conservative)
@@ -4998,7 +5325,7 @@ convert_dxil_mesh_stage(
   // a mesh shader without an amplification shader runs DispatchMesh's grid itself, which Metal has smaller than D3D12:
   // a grid past it runs in parts, and the raster scale's buffer tells each part's first group
   bool origin = mesh && link && !link->amplified && !conservative;
-  auto raster_scale = DefineRasterScale(func_signature, origin ? SM50_RASTER_SCALE_WORDS : 1);
+  auto raster_scale = DefineRasterScale(func_signature);
   auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, true);
 
   auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);

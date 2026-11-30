@@ -20,6 +20,8 @@
 
 #include "mullion_texture.hpp"
 #include "mullion_scaler.hpp"
+#include "mullion_command_constants.hpp"
+#include <algorithm>
 #include <cstdint>
 
 namespace mullion {
@@ -74,6 +76,10 @@ struct EncoderData {
   // the commands recorded in a pass of draws, copies or dispatches, counted as they are recorded: what encoding it
   // costs (MTLD3D12CommandQueue's Commands)
   uint32_t commands = 0;
+  // an Ordered render pass whose vertex stages need nothing the group of passes just before it wrote: only its
+  // fragments wait for that group, and its vertices for the one before ("a GPU can run the vertex stage of a pass
+  // while the fragment stage waits until another pass updates a fence", MTLFence)
+  bool late = false;
 };
 
 struct RenderEncoderColorAttachmentData {
@@ -110,6 +116,18 @@ struct RenderEncoderStencilAttachmentData {
   uint8_t clear_stencil;
 };
 
+// a run of PipelineStatisticsResult in one GPU heap buffer: `used` of `capacity` are the pass's draws'. A pass starts
+// with a small block and each next one doubles up to kCapacity, so a pass of a few draws does not take 56 KB of the
+// recording arena (a list of hundreds of passes would not fit)
+struct StatisticsBlock {
+  static constexpr uint32_t kFirstCapacity = 16;
+  static constexpr uint32_t kCapacity = 1024;
+  obj_handle_t buffer;
+  uint64_t offset, address;
+  uint32_t used, capacity;
+  StatisticsBlock *next;
+};
+
 struct RenderEncoderData : EncoderData {
   EncoderData *previous;
   std::array<RenderEncoderColorAttachmentData, 8> colors;
@@ -131,6 +149,8 @@ struct RenderEncoderData : EncoderData {
   // compute commands that run before the pass: the resolvers of its indirect commands, whose commands it then runs
   wmtcmd_compute_nop before_head{WMTComputeCommandNop};
   wmtcmd_base *before_tail = (wmtcmd_base *)&before_head;
+  // the pass's draw statistics counters, in blocks the pass zeroes together before it runs (FinishStatistics)
+  struct StatisticsBlock *statistics = nullptr, *statistics_last = nullptr;
   // MULLION_D3D12_GPU_ERRORS: where each of the pass's indirect commands' resolvers keeps its largest numbers
   struct Most {
     const uint32_t *words;
@@ -204,13 +224,16 @@ struct PredicateEncoderData : EncoderData {
   EncoderData *end;
 };
 
-// MetalFX temporal upscaling (`temporal`), or temporal denoised upscaling (`denoised`, its inputs in `denoise`)
+// MetalFX temporal upscaling (`temporal`), temporal denoised upscaling (`denoised`, its inputs in `denoise`), or frame
+// interpolation (`interpolator`, its inputs in `interpolate`)
 struct UpscaleEncoderData : EncoderData {
   Rc<TemporalScaler> temporal;
   Rc<DenoisedScaler> denoised;
-  WMT::Texture color, output, depth, motion, exposure;
+  Rc<FrameInterpolator> interpolator;
+  WMT::Texture color, output, depth, motion, exposure, reactive;
   WMTFXTemporalScalerProps props;
   WMTFXDenoisedScaleArgs denoise;
+  WMTFXFrameInterpolateArgs interpolate;
 };
 
 // a command on acceleration structures that cannot be recorded when the application records it: a deserializing

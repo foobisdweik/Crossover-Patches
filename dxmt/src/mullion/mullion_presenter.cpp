@@ -162,6 +162,9 @@ Presenter::synchronizeLayerProperties() {
   MullionPresentMetadata metadata;
 
   metadata.presentation = presentation_;
+  static const float sharpness =
+      std::clamp(Config::getInstance().getOption<float>("dxgi.presentSharpness", 0.0f), 0.0f, 1.0f);
+  metadata.sharpness = sharpness;
   metadata.edr_scale = 1.0;
   metadata.max_content_luminance = 10000;
   metadata.max_display_luminance = display_edr_value_.maximum_potential_edr_color_component_value * 100;

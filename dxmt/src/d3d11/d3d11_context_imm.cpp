@@ -84,7 +84,16 @@ ImmediateContextBase::RecordWrappedUse(D3D11ResourceCommon *resource, const Reso
 
 template <>
 void
+ImmediateContextBase::MoveToFormatViews() {
+  if (device->FormatViewMovesPending())
+    for (auto &[texture, moved] : device->TakeFormatViewMoves())
+      MoveToFormatView(texture, std::move(moved));
+}
+
+template <>
+void
 ImmediateContextBase::PrepareTextureUse(std::span<const Rc<Texture>> textures) {
+  MoveToFormatViews();
   if (ctx_state.returned.empty())
     return;
   bool split = false;
@@ -218,19 +227,7 @@ public:
     auto coherent_seq_id = cmd_queue.CoherentSeqId();
     if (auto dynamic = GetDynamicBuffer(pResource, &buffer_length, &bind_flag)) {
       if (MapType == D3D11_MAP_WRITE_DISCARD) {
-        if (bind_flag & D3D11_BIND_VERTEX_BUFFER) {
-          state_.InputAssembler.VertexBuffers.set_dirty();
-        }
-        if (bind_flag & D3D11_BIND_CONSTANT_BUFFER) {
-          for (auto &stage : state_.ShaderStages) {
-            stage.ConstantBuffers.set_dirty();
-          }
-        }
-        if (bind_flag & D3D11_BIND_SHADER_RESOURCE) {
-          for (auto &stage : state_.ShaderStages) {
-            stage.SRVs.set_dirty();
-          }
-        }
+        DirtyBindingsOf(GetResourceCommon(pResource), bind_flag);
 
         pMappedResource->pData = MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id);
         pMappedResource->RowPitch = buffer_length;
@@ -243,9 +240,7 @@ public:
       return S_OK;
     }
     if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
-      for (auto &stage : state_.ShaderStages) {
-        stage.SRVs.set_dirty();
-      }
+      DirtyBindingsOf(GetResourceCommon(pResource), D3D11_BIND_SHADER_RESOURCE);
 
       pMappedResource->pData = MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id);
       pMappedResource->RowPitch = row_pitch;
@@ -253,9 +248,7 @@ public:
       return S_OK;
     }
     if (auto dynamic = GetDynamicLinearTexture(pResource, &row_pitch, &depth_pitch)) {
-      for (auto &stage : state_.ShaderStages) {
-        stage.SRVs.set_dirty();
-      }
+      DirtyBindingsOf(GetResourceCommon(pResource), D3D11_BIND_SHADER_RESOURCE);
 
       dynamic->updateImmediateName(current_seq_id, dynamic->allocate(coherent_seq_id), false);
       EmitST([allocation = dynamic->immediateName(),
@@ -368,6 +361,7 @@ public:
       static_cast<MTLD3D11OcclusionQuery *>(pAsync)->begun = pipeline_counts_;
       auto query = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->Begin();
       VisibilityQueryBoundary(active_visibility_queries_++ != 0);
+      active_occlusion_queries_ += desc.Query != D3D11_QUERY_PIPELINE_STATISTICS;
       EmitST([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
         enc.beginVisibilityResultQuery(std::move(query));
       });
@@ -448,6 +442,7 @@ public:
       occlusion->counts = PipelineCountsSince(occlusion->begun);
       auto query = occlusion->End();
       VisibilityQueryBoundary(active_visibility_queries_-- != 0);
+      active_occlusion_queries_ -= desc.Query != D3D11_QUERY_PIPELINE_STATISTICS;
       EmitST([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
         enc.endVisibilityResultQuery(std::move(query));
       });

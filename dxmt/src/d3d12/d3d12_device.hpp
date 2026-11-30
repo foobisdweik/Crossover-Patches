@@ -604,6 +604,9 @@ public:
   // the mesh threadgroups an object threadgroup starts for each primitive: the geometry shader's instances, 1 when
   // the mesh stage only passes primitives on, 0 when it starts none (stream output alone)
   uint32_t mesh_instances = 0;
+  // the geometry shader invocations each of a geometry draw's mesh threadgroups runs, a thread each
+  // (SM50GeometryMeshInvocations)
+  uint32_t gs_mesh_invocations = 1;
   // a pipeline without a geometry shader, whose topologies with adjacency run as geometry pipelines that pass the
   // primitives on; and one of stream output alone of patches, whose control points only the topology tells. their
   // Metal pipelines are made by topology, and for stream output's counting pass. null when it cannot be made
@@ -636,7 +639,10 @@ public:
   // when an indirect command buffer draws them, so none is set
   bool unbiased = false;
   // the samples a pass without targets rasterizes (RasterSampleCount of ForcedSampleCount), 0 for its targets'
-  uint32_t forced_sample_count;
+  uint32_t forced_sample_count = 0;
+  // a pipeline that could not be made, given to the application with d3d12.ignoreFailedPipelines: its draws are dropped
+  // before they reach a pass
+  bool failed = false;
   // each raster sample stands for two of the description's (RasterSampleCount)
   bool paired_samples = false;
   // D3D12_DEPTH_STENCIL_DESC1::DepthBoundsTestEnable, on a device that has the test, and on one that has not, where the
@@ -719,11 +725,14 @@ public:
     mullion::shared_mutex mutex;
     std::unordered_map<MTLD3D12SamplerKey, MTLD3D12CachedSampler, MTLD3D12SamplerKeyHash> made;
   } samplers;
-  // the bytecode lean pipelines keep, once per shader however many pipelines share it
+  // the bytecode pipelines keep to make variants of their shaders later, once per shader however many pipelines
+  // share it (KeepShader)
   struct {
     mullion::mutex mutex;
     std::unordered_map<Sha1Digest, std::weak_ptr<const std::string>> bytes;
-  } lean_shaders;
+  } kept_shaders;
+  // a copy of `code` that outlives the application's, the one other pipelines of the shader hold while they live
+  std::shared_ptr<const std::string> KeepShader(D3D12_SHADER_BYTECODE code);
   // the Metal functions pipelines are made of, with what they were loaded from, by their conversion's key
   // (CompileFunction): made once while any pipeline holds them
   struct SharedFunction {
@@ -747,7 +756,7 @@ public:
   // one at a time
   template <typename Info, typename Make>
   auto
-  Archived(Info info, WMT::Reference<WMT::Error> &error, Make make) {
+  Archived(Info info, WMT::Reference<WMT::Error> &error, Make make, const Sha1Digest &pipeline) {
     std::shared_lock lock(archive_lock);
     auto archives = PipelineArchives();
     if (archives.empty())
@@ -757,19 +766,34 @@ public:
     info.fail_on_binary_archive_miss = true;
     if (auto found = make(info, error))
       return found;
+    // Compiling the miss with the same archives can make Metal release a binary entry twice at teardown.
     info.fail_on_binary_archive_miss = false;
+    info.num_binary_archives_for_lookup = 0;
+    info.binary_archives_for_lookup.set(nullptr);
     info.keep_for_binary_archive = true;
     error = {};
     auto made = make(info, error);
     if (made)
-      ArchivePipeline(made);
+      ArchivePipeline(made, pipeline);
     return made;
   }
   // the device's archive in shards, the last one added to, opened when the first pipeline is made; none without a
   // shader cache (ShaderCacheDirectory)
   virtual std::span<const obj_handle_t> PipelineArchives() = 0;
-  // a pipeline made with keep_for_binary_archive, for the archive's thread to add
-  virtual void ArchivePipeline(WMT::Object pipeline) = 0;
+  // a pipeline made with keep_for_binary_archive, for the archive's thread to add, and the key of the D3D12 pipeline
+  // it is made for (PipelineKey), recorded once its file is written (InArchive)
+  virtual void ArchivePipeline(WMT::Object pipeline, const Sha1Digest &key) = 0;
+  // whether the archive holds a Metal pipeline made for a D3D12 pipeline of this key
+  virtual bool InArchive(const Sha1Digest &key) = 0;
+  // Metal's compile of a D3D12 pipeline of this key ahead of its first draw, on the compile threads, unless the
+  // archive holds it: then its first draw makes it from there, which is a lookup, and one the application never draws
+  // is never made. a Metal pipeline costs the process its memory from when it is made to the process's end, released
+  // or not (macOS 27.3)
+  void
+  Defer(std::shared_ptr<DeferredPipeline> pipeline, const Sha1Digest &key) {
+    if (!InArchive(key))
+      DeferredPipeline::Queue(std::move(pipeline));
+  }
   // pipelines are looked up under it shared, and the archive is written under it whole
   mullion::shared_mutex archive_lock;
   // Metal 4's flexible pipelines (MULLION_D3D12_FLEXIBLE=1 turns them on): one pipeline of each state but its targets'
@@ -893,6 +917,9 @@ public:
   virtual uint64_t GetNullBuffer() = 0;
   // the buffer of those zeros
   virtual obj_handle_t GetNullBufferHandle() = 0;
+  // the tessellation templates every tessellated draw's object and mesh stages read
+  // (SM50_BINDING_INDEX_TESSELLATION_TEMPLATES), made with the first; none where Metal makes no buffer
+  virtual obj_handle_t GetTessellationTemplates() = 0;
   // removes the device if a 64-bit atomic gave up waiting for its lock (dxil_converter.cpp)
   virtual void CheckAtomicLocks() = 0;
 
@@ -943,8 +970,14 @@ public:
       BufferAllocation *src, BufferAllocation *dst, const std::vector<WMTSparseBufferMappingCopy> &ranges
   ) = 0;
   virtual std::vector<uint64_t> SparseBufferMappings() = 0;
+  // cached Metal buffer holding the current SparseBufferMappings() snapshot; invalidated on mapping changes
+  virtual WMT::Reference<WMT::Buffer> SparseBufferMappingsBuffer() = 0;
   // whether a reserved buffer exists, which SparseBufferMappings has an entry for whatever it maps
   virtual bool HasSparseBuffers() = 0;
+  // whether a reserved buffer's tile has ever been mapped (UpdateTileMappings, on any queue): until one has, nothing is
+  // reached through a reserved buffer, and an aliasing barrier orders nothing a reserved buffer adds. it is never
+  // false again, so false where a queue encodes a list means no mapping, on that queue or one it waited for, came first
+  virtual bool SparseTilesMapped() = 0;
 
   virtual InternalCommandLibrary& GetLib() = 0;
 
@@ -1015,6 +1048,10 @@ public:
   // the tiers of what shaders emulate (d3d12.reportEmulatedFeatures): conservative rasterization, variable rate
   // shading, sampler feedback and programmed sample positions, reported as absent without it
   bool report_emulated_features = false;
+  // a pipeline Metal or the converter could not make, given to the application as one whose draws and dispatches
+  // are dropped, instead of failing its creation (d3d12.ignoreFailedPipelines): an application
+  // that does not expect CreateGraphicsPipelineState to fail keeps running without that pipeline's work
+  bool ignore_failed_pipelines = false;
 
   // the scratch area each list's indirect stream output commands share, from D3D11's start (kStagingBlockSize): a
   // command that lacked room was not run, and grows it for lists recorded later
@@ -1108,7 +1145,9 @@ CreatePlacedBuffer(
 );
 
 HRESULT
-OpenHeap(MTLD3D12Device *pDevice, const void *Address, HANDLE Mapping, REFIID riid, void **ppHeap);
+OpenHeap(
+    MTLD3D12Device *pDevice, const void *Address, HANDLE Mapping, REFIID riid, void **ppHeap, SIZE_T Size = 0
+);
 
 HRESULT
 CreateHeap(MTLD3D12Device *pDevice, const D3D12_HEAP_DESC *pDesc, REFIID riid, void **ppHeap);

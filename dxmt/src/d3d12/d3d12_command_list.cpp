@@ -16,6 +16,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <atomic>
 #include <bit>
 #include <functional>
 #include "d3d12_command_allocator.hpp"
@@ -30,6 +31,7 @@
 #include "util_env.hpp"
 #include "d3d12_interfaces.hpp"
 #include "mullion_scaler.hpp"
+#include "config/config.hpp"
 
 namespace mullion {
 
@@ -133,6 +135,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // the resolves the render pass runs when it ends
   std::vector<std::pair<D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_PARAMETERS, D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS>>
       pass_resolves_;
+  // the textures the render pass discards when it ends (D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD, or a resolve's
+  // source it need not preserve)
+  std::vector<Texture *> pass_discards_;
 
   std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertex_buffers_;
 
@@ -286,6 +291,19 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // OMSetDepthBounds' range, NaN as 0; the pass has a range set when depth_bounds_set_
   FLOAT depth_bounds_[2];
   bool depth_bounds_set_ = false;
+  // state last encoded in the open render/compute pass, to skip redundant Metal calls
+  obj_handle_t pass_dsso_ = 0;
+  bool pass_rasterizer_set_ = false;
+  struct PassRasterizerState {
+    WMTCullMode cull_mode;
+    WMTDepthClipMode depth_clip_mode;
+    WMTTriangleFillMode fill_mode;
+    FLOAT depth_bias;
+    FLOAT depth_bias_clamp;
+    FLOAT scole_scale;
+    WMTWinding winding;
+  } pass_rasterizer_{};
+  obj_handle_t compute_root_buf_ = 0;
   // the last render pass a draw of a pipeline that uses UAVs or stream output was in: a UAV barrier orders nothing
   // inside another
   EncoderData *uav_draw_pass_ = nullptr;
@@ -293,18 +311,28 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // wrote, unless they wrote through UAVs or stream output (PassWrote)
   const EncoderData *targets_pass_ = nullptr;
   std::array<const Texture *, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1> targets_{};
+  // the allocations DiscardResource left undefined whole, which the next render pass loads nothing of: while the
+  // allocator's encoders are as they were then (discard_last_, discard_current_), as a clear, copy or other pass between
+  // would give them contents again (DiscardTexture)
+  std::vector<const TextureAllocation *> discarded_;
+  const EncoderData *discard_last_ = nullptr, *discard_current_ = nullptr;
   // what orders the passes (EncoderData::overlap): events that order work without a pass of their own (barriers,
   // queries, predication, stream output) so far; the last pass a draw or dispatch began, and how many such events
   // there had been then; and what render passes drew to since the last ordering point
   uint64_t order_serial_ = 0, plain_serial_ = 0;
   const EncoderData *plain_pass_ = nullptr;
   std::vector<const Texture *> overlap_targets_;
+  // an ordering point since the last pass a draw or dispatch began that the vertex stages of draws after it may
+  // depend on (EncoderData::late)
+  bool vertex_order_ = false;
 
   // work after this point waits for work before it: the open pass too, which barriers that do not end it (Order),
-  // queries and stream output leave open, and whose later draws or dispatches may read what passes before it wrote
+  // queries and stream output leave open, and whose later draws or dispatches may read what passes before it wrote.
+  // `vertices`: work after it may read in a vertex stage what work before it wrote
   void
-  OrderingPoint() {
+  OrderingPoint(bool vertices = true) {
     order_serial_++;
+    vertex_order_ |= vertices;
     if (allocator_->encoder_current)
       allocator_->encoder_current->overlap = PassOverlap::Ordered;
   }
@@ -323,6 +351,10 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       return texture && std::ranges::find(overlap_targets_, texture) != overlap_targets_.end();
     });
     pass->overlap = !follows ? PassOverlap::Ordered : shared ? PassOverlap::Shared : PassOverlap::Independent;
+    // only barriers whose work after them is pixel shading, render targets or depth since the last such pass
+    pass->late = !first && !follows && plain_pass_ && allocator_->encoder_last == plain_pass_ && !vertex_order_ &&
+                 pass->type == EncoderType::Render;
+    vertex_order_ = false;
     for (auto texture : targets)
       if (texture)
         overlap_targets_.push_back(texture);
@@ -418,6 +450,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   };
   std::vector<ActiveQuery> active_queries_;
   std::vector<uint64_t> visibility_slots_;
+  // whether a draw counted in the last slot
+  bool visibility_drawn_ = false;
   std::vector<std::pair<MTLD3D12QueryHeap *, OcclusionSum>> occlusion_sums_;
 
   // running and ended queries retain their GPU draw counts and indirect dispatches until summed into the heap
@@ -493,24 +527,33 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     if (predication_region_)
       draw.skips = allocator_->gpu_heap_buffer_address_ +
                    (reinterpret_cast<char *>(&predication_region_->skips) - static_cast<char *>(allocator_->gpu_heap_));
-    auto [result, result_offset] =
-        allocator_->AllocateGPUHeap(sizeof(PipelineStatisticsResult), alignof(PipelineStatisticsResult));
-    if (allocator_->records_)
-      allocator_->RecordGPUHeap(result, sizeof(PipelineStatisticsResult), "draw statistics", 0,
-                                sizeof(PipelineStatisticsResult));
-    draw.result = allocator_->gpu_heap_buffer_address_ + result_offset;
-    draw_statistics_.push_back(draw.result);
-    auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(draw), alignof(PipelineStatisticsDraw));
-    if (allocator_->records_)
-      allocator_->RecordGPUHeap(mapped, sizeof(draw), "statistics draw");
-    memcpy(mapped, &draw, sizeof(draw));
-    EncodePipelineStatisticsDraw([&]<typename T>() -> T & { return allocator_->EncodeRenderCommand<T>(); },
-                                 device_->GetLib().PipelineStatistics(), Pipeline(), allocator_->gpu_heap_buffer_,
-                                 offset, allocator_->gpu_heap_buffer_, result_offset,
-                                 draw.threads ? device_->GetLib().PipelineStatistics(true) : WMT::RenderPipelineState{},
-                                 draw.threads);
-    // it binds a fragment buffer of its own
-    ForgetBuffers();
+    if (!draw.first) {
+      // nothing to correct for strip cuts: its counters were zeroed with the pass's others (FinishStatistics), so the
+      // draw only binds its own
+      auto slot = allocator_->NextStatisticsSlot();
+      draw_statistics_.push_back(slot.address);
+      EncodePipelineStatisticsBinding([&]<typename T>() -> T & { return allocator_->EncodeRenderCommand<T>(); },
+                                      slot.buffer, slot.offset, slot.first_in_block);
+    } else {
+      auto [result, result_offset] =
+          allocator_->AllocateGPUHeap(sizeof(PipelineStatisticsResult), alignof(PipelineStatisticsResult));
+      if (allocator_->records_)
+        allocator_->RecordGPUHeap(result, sizeof(PipelineStatisticsResult), "draw statistics", 0,
+                                  sizeof(PipelineStatisticsResult));
+      draw.result = allocator_->gpu_heap_buffer_address_ + result_offset;
+      draw_statistics_.push_back(draw.result);
+      auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(draw), alignof(PipelineStatisticsDraw));
+      if (allocator_->records_)
+        allocator_->RecordGPUHeap(mapped, sizeof(draw), "statistics draw");
+      memcpy(mapped, &draw, sizeof(draw));
+      EncodePipelineStatisticsDraw([&]<typename T>() -> T & { return allocator_->EncodeRenderCommand<T>(); },
+                                   device_->GetLib().PipelineStatistics(), Pipeline(), allocator_->gpu_heap_buffer_,
+                                   offset, allocator_->gpu_heap_buffer_, result_offset,
+                                   draw.threads ? device_->GetLib().PipelineStatistics(true) : WMT::RenderPipelineState{},
+                                   draw.threads);
+      // it binds a fragment buffer of its own
+      ForgetBuffers();
+    }
     uint64_t primitives = Primitives(vertices) * instances;
     vertices *= instances;
     if (predication_region_) {
@@ -537,6 +580,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
                       : nullptr;
     if (!render)
       return;
+    visibility_drawn_ = false;
     auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setvisibilitymode>();
     cmd.type = WMTRenderCommandSetVisibilityMode;
     cmd.mode = WMTVisibilityResultModeDisabled;
@@ -816,6 +860,9 @@ public:
     // again
     depth_bounds_pass_ = nullptr;
     depth_bounds_stale_ = true;
+    pass_dsso_ = 0;
+    pass_rasterizer_set_ = false;
+    compute_root_buf_ = 0;
 
     rootsig_graphics_ = nullptr;
     memset(rootarg_graphics_staging_, 0, sizeof(rootarg_graphics_staging_));
@@ -849,6 +896,7 @@ public:
     ResetState(pInitialPipelineState);
     bundle_.clear();
     clears_.clear();
+    discarded_.clear();
     markers_.clear();
     plain_pass_ = nullptr;
     order_serial_ = 0;
@@ -1010,11 +1058,13 @@ public:
     samples.buffer = depth_bounds_samples_;
     samples.offset = 0;
     samples.index = 1;
-    // DepthBounds, mullion_command.metal
-    struct {
+    // DepthBounds, mullion_command.metal (float2 has 8-byte alignment in MSL, so sizeof(DepthBounds) == 16)
+    struct alignas(8) {
       float range[2];
       uint32_t pitch;
-    } bounds{{std::clamp(depth_bounds_[0], 0.0f, 1.0f), std::clamp(depth_bounds_[1], 0.0f, 1.0f)}, dsv.Width};
+      uint32_t pad;
+    } bounds{{std::clamp(depth_bounds_[0], 0.0f, 1.0f), std::clamp(depth_bounds_[1], 0.0f, 1.0f)}, dsv.Width, 0};
+    static_assert(sizeof(bounds) == 16);
     auto &bytes = allocator_->EncodeComputeCommand<wmtcmd_compute_setbytes>();
     bytes.type = WMTComputeCommandSetBytes;
     bytes.bytes.set(memcpy(allocator_->AllocateCPUHeap(sizeof(bounds), 16), &bounds, sizeof(bounds)));
@@ -1143,6 +1193,8 @@ public:
         continue;
       }
       // out of the list, which only clear passes leave: the next one, if a clear, follows the one before now
+      if (plain_pass_ == clear)
+        plain_pass_ = clear->overlap == PassOverlap::Ordered ? nullptr : clear->previous;
       clear->previous->next = clear->next;
       if (clear->next && clear->next->type == EncoderType::Clear)
         static_cast<RenderEncoderData *>(clear->next)->previous = clear->previous;
@@ -1160,12 +1212,8 @@ public:
 
   DrawCallStatus
   PreDraw(bool SkipResourceBinding = false) {
-    // a sampler that needs what the pipeline leaves out may have come since it was set (MTLD3D12PipelineState::left_out)
-    while (pso_graphics_ && (pso_graphics_->left_out & device_->sampler_emulations)) {
-      pso_graphics_ = static_cast<MTLD3D12GraphicsPipelineState *>(pso_graphics_->Fuller(device_));
-      dirty_state_.set(DirtyState::GraphicsPipelineState);
-    }
-    if (!pso_graphics_)
+    TakeFuller();
+    if (!pso_graphics_ || pso_graphics_->failed)
       return DrawCallStatus::Invalid;
     // a draw that tests the depth bounds where the GPU cannot finds the samples that pass first, unless the pass it is
     // in has them for this range and nothing has written depth since
@@ -1194,7 +1242,17 @@ public:
          (dirty_state_.test(DirtyState::Viewport) && pass->viewports + count > WMT::kPassRectangles) ||
          (pass->rasterless && !pso_graphics_->rasterless)))
       allocator_->InvalidateCurrentPass();
+    // Metal counts a slot's samples in 32 bits (tests/native/visibility_width.swift): a draw an occlusion query counts
+    // after another in its slot takes one of its own, and only a draw of 2^32 samples alone wraps
+    if (visibility_drawn_ && !active_queries_.empty())
+      CountVisibility();
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Render) {
+      // what was discarded with nothing since loads nothing (DiscardTexture)
+      bool discards = !discarded_.empty() && discard_last_ == allocator_->encoder_last &&
+                      discard_current_ == allocator_->encoder_current;
+      auto discarded = [&](const TextureViewRef &view) {
+        return discards && view && std::ranges::find(discarded_, view->allocation) != discarded_.end();
+      };
 
       allocator_->InvalidateCurrentPass();
       auto render = allocator_->AllocatePass<RenderEncoderData>();
@@ -1223,7 +1281,7 @@ public:
         auto &rt = render->colors[i];
         rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
         rt.depth_plane = AttachmentDesc.DepthPlane;
-        rt.load_action = WMTLoadActionLoad;
+        rt.load_action = discarded(rt.attachment) ? WMTLoadActionDontCare : WMTLoadActionLoad;
         rt.store_action = WMTStoreActionStore;
         render_target_width = std::min(render_target_width, AttachmentDesc.Width);
         render_target_height = std::min(render_target_height, AttachmentDesc.Height);
@@ -1243,14 +1301,14 @@ public:
           auto &rt = render->depth;
           rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
           rt.depth_plane = 0; // DSV cannot be 3D
-          rt.load_action = WMTLoadActionLoad;
+          rt.load_action = discarded(rt.attachment) ? WMTLoadActionDontCare : WMTLoadActionLoad;
           rt.store_action = WMTStoreActionStore;
         }
         if (dsv_planar_flags & 2) {
           auto &rt = render->stencil;
           rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
           rt.depth_plane = 0; // DSV cannot be 3D
-          rt.load_action = WMTLoadActionLoad;
+          rt.load_action = discarded(rt.attachment) ? WMTLoadActionDontCare : WMTLoadActionLoad;
           rt.store_action = WMTStoreActionStore;
         }
         render->dsv_planar_flags = dsv_planar_flags;
@@ -1286,6 +1344,8 @@ public:
       dirty_state_.set(DirtyState::Viewport, DirtyState::ScissorRect);
       dirty_state_.set(DirtyState::BlendFactor, DirtyState::StencilRef, DirtyState::DepthBounds);
       depth_bounds_set_ = false;
+      pass_dsso_ = 0;
+      pass_rasterizer_set_ = false;
       dirty_state_.set(DirtyState::GraphicsPipelineState);
       if (bounds_found) {
         depth_bounds_pass_ = allocator_->encoder_current;
@@ -1295,7 +1355,11 @@ public:
         shading_rate_pass_ = allocator_->encoder_current;
       if (!active_queries_.empty())
         CountVisibility();
+    } else if (vertex_order_) {
+      // a draw whose vertices may read what the pass's own work since it began did not
+      allocator_->encoder_current->late = false;
     }
+    visibility_drawn_ = !active_queries_.empty();
 
     // the conservative rasterizer's viewports and state, bound again when they or the pipeline change
     bool conservative_dirty = dirty_state_.test(DirtyState::GraphicsPipelineState) || dirty_state_.test(DirtyState::Viewport);
@@ -1312,29 +1376,47 @@ public:
       if (device_->NamesPasses())
         device_->NamePass(allocator_->encoder_current, pso_graphics_->name, pipeline);
 
-      auto &cmd_setdsso = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthstencilstate>();
-      cmd_setdsso.type = WMTRenderCommandSetDepthStencilState;
-      cmd_setdsso.depth_stencil_state = pso_graphics_->GetDepthStencilState(
-        static_cast<RenderEncoderData *>(allocator_->encoder_current)->dsv_planar_flags,
-        static_cast<RenderEncoderData *>(allocator_->encoder_current)->dsv_readonly_flags
+      // the planes the pipeline has: a pass may have more (SetPipelineState)
+      auto dsso = pso_graphics_->GetDepthStencilState(
+          static_cast<RenderEncoderData *>(allocator_->encoder_current)->dsv_planar_flags & pso_graphics_->dsv_mask,
+          static_cast<RenderEncoderData *>(allocator_->encoder_current)->dsv_readonly_flags
       );
+      if (dsso.handle != pass_dsso_) {
+        auto &cmd_setdsso = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthstencilstate>();
+        cmd_setdsso.type = WMTRenderCommandSetDepthStencilState;
+        cmd_setdsso.depth_stencil_state = dsso;
+        pass_dsso_ = dsso.handle;
+      }
 
-      auto &cmd_setrs = allocator_->EncodeRenderCommand<wmtcmd_render_setrasterizerstate>();
-      cmd_setrs.type = WMTRenderCommandSetRasterizerState;
-      cmd_setrs.cull_mode = pso_graphics_->cull_mode;
-      // a conservative rasterizer clips depth itself, and its grown triangles' depth goes past the polygon's
-      cmd_setrs.depth_clip_mode = pso_graphics_->conservative ? WMTDepthClipModeClamp : pso_graphics_->depth_clip_mode;
-      cmd_setrs.fill_mode = pso_graphics_->fill_mode;
       // one by one: libstdc++ assigns no std::array to a std::tuple of references
       auto [depth_bias, depth_bias_clamp, scole_scale] =
           pso_graphics_->unbiased ? std::array<FLOAT, 3>{}
                                   : depth_bias_.value_or(std::array{
                                         pso_graphics_->depth_bias, pso_graphics_->depth_bias_clamp, pso_graphics_->scole_scale
                                     });
-      cmd_setrs.depth_bias = depth_bias;
-      cmd_setrs.depth_bias_clamp = depth_bias_clamp;
-      cmd_setrs.scole_scale = scole_scale;
-      cmd_setrs.winding = pso_graphics_->winding;
+      // a conservative rasterizer clips depth itself, and its grown triangles' depth goes past the polygon's
+      PassRasterizerState rs{
+          pso_graphics_->cull_mode,
+          pso_graphics_->conservative ? WMTDepthClipModeClamp : pso_graphics_->depth_clip_mode,
+          pso_graphics_->fill_mode,
+          depth_bias,
+          depth_bias_clamp,
+          scole_scale,
+          pso_graphics_->winding,
+      };
+      if (!pass_rasterizer_set_ || memcmp(&pass_rasterizer_, &rs, sizeof(rs)) != 0) {
+        auto &cmd_setrs = allocator_->EncodeRenderCommand<wmtcmd_render_setrasterizerstate>();
+        cmd_setrs.type = WMTRenderCommandSetRasterizerState;
+        cmd_setrs.cull_mode = rs.cull_mode;
+        cmd_setrs.depth_clip_mode = rs.depth_clip_mode;
+        cmd_setrs.fill_mode = rs.fill_mode;
+        cmd_setrs.depth_bias = rs.depth_bias;
+        cmd_setrs.depth_bias_clamp = rs.depth_bias_clamp;
+        cmd_setrs.scole_scale = rs.scole_scale;
+        cmd_setrs.winding = rs.winding;
+        pass_rasterizer_ = rs;
+        pass_rasterizer_set_ = true;
+      }
 
       dirty_state_.clr(DirtyState::GraphicsPipelineState);
     }
@@ -1367,6 +1449,11 @@ public:
         EncodeBuffer(WMTRenderCommandSetVertexBuffer, Offset, SM50_BINDING_INDEX_VERTEX_BUFFER);
       dirty_state_.clr(DirtyState::VertexBuffer);
     }
+    // a tessellated draw's stages read the device's tessellation templates; EncodeBuffer binds them once a pass
+    if (pso_graphics_->threads_per_patch)
+      if (auto templates = device_->GetTessellationTemplates())
+        for (auto stage : {WMTRenderCommandSetObjectBuffer, WMTRenderCommandSetMeshBuffer})
+          EncodeBuffer(stage, 0, SM50_BINDING_INDEX_TESSELLATION_TEMPLATES, templates);
 
     if (dirty_state_.test(DirtyState::GraphicsRootArguments) && !SkipResourceBinding) {
       if (rootsig_graphics_) {
@@ -1378,7 +1465,7 @@ public:
     }
 
     if (dirty_state_.test(DirtyState::GraphicsRootSignature) && !SkipResourceBinding) {
-      if (rootsig_graphics_)
+      if (rootsig_graphics_ && rootsig_graphics_->NumStaticSamplers)
         geometry_buffer(EncodeStaticSamplers(rootsig_graphics_.ptr()), SM50_BINDING_INDEX_STATIC_SAMPLERS);
       dirty_state_.clr(DirtyState::GraphicsRootSignature);
     }
@@ -1507,13 +1594,12 @@ public:
       bytes.bytes.set(memcpy(allocator_->AllocateCPUHeap(sizeof(words), 16), words, sizeof(words)));
       bytes.length = sizeof(words);
       bytes.index = SM50_BINDING_INDEX_DEPTH_BOUNDS;
-      if (bounds_tested) {
-        auto &buffer = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
-        buffer.type = WMTRenderCommandSetFragmentBuffer;
-        buffer.buffer = depth_bounds_samples_;
-        buffer.offset = 0;
-        buffer.index = SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES;
-      }
+      // The shader declares the samples buffer even when the draw has no depth attachment.
+      auto &buffer = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+      buffer.type = WMTRenderCommandSetFragmentBuffer;
+      buffer.buffer = bounds_tested ? depth_bounds_samples_.handle : device_->GetNullBufferHandle();
+      buffer.offset = 0;
+      buffer.index = SM50_BINDING_INDEX_DEPTH_BOUNDS_SAMPLES;
     }
     // coarse shading's rates and combiners, and its image's bytes (or none, but a buffer bound)
     if (coarse) {
@@ -1576,8 +1662,8 @@ public:
   // buffer may leave other bindings behind, so ExecuteIndirect forgets them (ForgetBuffers)
   struct {
     const EncoderData *pass = nullptr;
-    obj_handle_t buffer[4][16];
-    uint64_t offset[4][16];
+    obj_handle_t buffer[4][SM50_BINDING_INDEX_TESSELLATION_TEMPLATES + 1];
+    uint64_t offset[4][SM50_BINDING_INDEX_TESSELLATION_TEMPLATES + 1];
   } bound_;
 
   void
@@ -1669,6 +1755,15 @@ public:
     cmd.parts = pso_graphics_->tessellation_parts;
   }
 
+  // a sampler that needs what the pipeline leaves out may have come since it was set (MTLD3D12PipelineState::left_out)
+  void
+  TakeFuller() {
+    while (pso_graphics_ && (pso_graphics_->left_out & device_->sampler_emulations)) {
+      pso_graphics_ = static_cast<MTLD3D12GraphicsPipelineState *>(pso_graphics_->Fuller(device_));
+      dirty_state_.set(DirtyState::GraphicsPipelineState);
+    }
+  }
+
   static bool
   Strip(D3D12_PRIMITIVE_TOPOLOGY Topology) {
     return Topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP || Topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP ||
@@ -1744,7 +1839,8 @@ public:
     auto parts = geometry_draw_parts(
         warps, Args.InstanceCount,
         get_gs_max_object_threadgroups(
-            topology_, pso_graphics_->vertex_registers, pso_graphics_->mesh_instances, -1ull, device_->mesh_bytes_per_draw
+            topology_, pso_graphics_->vertex_registers, pso_graphics_->mesh_instances, -1ull, device_->mesh_bytes_per_draw,
+            pso_graphics_->gs_mesh_invocations
         )
     );
     if (!parts)
@@ -1770,8 +1866,8 @@ public:
       cmd.instance_count = Args.InstanceCount;
       cmd.vertex_per_warp = vertex_per_warp;
       cmd.max_object_threadgroups = *parts;
-      // a conservative hull's points, a thread each
-      cmd.mesh_threads = pso_graphics_->conservative_hull ? SM50_CONSERVATIVE_HULL_POINTS : 1;
+      // a conservative hull's points, a thread each, or a geometry shader's invocations
+      cmd.mesh_threads = pso_graphics_->conservative_hull ? SM50_CONSERVATIVE_HULL_POINTS : pso_graphics_->gs_mesh_invocations;
     };
     if (!pso_graphics_->stream_output)
       return draw();
@@ -2045,6 +2141,7 @@ public:
     compute->cmd_tail = (wmtcmd_base *)&compute->cmd_head;
     dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
     dirty_state_.set(DirtyState::ComputePipelineState);
+    compute_root_buf_ = 0;
     return compute;
   }
 
@@ -2086,17 +2183,25 @@ public:
       if (rootsig_compute_) {
         auto uploaded =
             UploadRootArguments(rootsig_compute_.ptr(), rootarg_compute_staging_, rootarg_compute_uploaded_);
-        auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-        cmd_argbuf.type = WMTComputeCommandSetBuffer;
-        cmd_argbuf.buffer = uploaded.buffer;
-        cmd_argbuf.offset = uploaded.offset;
-        cmd_argbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
+        if (uploaded.buffer == compute_root_buf_) {
+          auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbufferoffset>();
+          cmd_argbuf.type = WMTComputeCommandSetBufferOffset;
+          cmd_argbuf.offset = uploaded.offset;
+          cmd_argbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
+        } else {
+          auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
+          cmd_argbuf.type = WMTComputeCommandSetBuffer;
+          cmd_argbuf.buffer = uploaded.buffer;
+          cmd_argbuf.offset = uploaded.offset;
+          cmd_argbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
+          compute_root_buf_ = uploaded.buffer;
+        }
       }
       dirty_state_.clr(DirtyState::ComputeRootArguments);
     }
 
     if (dirty_state_.test(DirtyState::ComputeRootSignature) && !SkipResourceBinding) {
-      if (rootsig_compute_) {
+      if (rootsig_compute_ && rootsig_compute_->NumStaticSamplers) {
         auto Offset = EncodeStaticSamplers(rootsig_compute_.ptr());
         auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
         cmd_argbuf.type = WMTComputeCommandSetBuffer;
@@ -2766,6 +2871,9 @@ public:
   RSSetViewports(UINT NumViewports, const D3D12_VIEWPORT *pViewports) {
     if (NumViewports > D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE)
       return;
+    if (num_viewports == NumViewports &&
+        (!NumViewports || memcmp(viewports, pViewports, NumViewports * sizeof(D3D12_VIEWPORT)) == 0))
+      return;
     num_viewports = NumViewports;
     for (auto i = 0u; i < NumViewports; i++) {
       viewports[i] = pViewports[i];
@@ -2777,6 +2885,8 @@ public:
   void STDMETHODCALLTYPE
   RSSetScissorRects(UINT NumRects, const D3D12_RECT *rects) {
     if (NumRects > D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE)
+      return;
+    if (num_scissors == NumRects && (!NumRects || memcmp(scissors, rects, NumRects * sizeof(D3D12_RECT)) == 0))
       return;
     num_scissors = NumRects;
     for (auto i = 0u; i < NumRects; i++) {
@@ -2791,6 +2901,8 @@ public:
     decltype(blend_factor_) f;
     BlendFactors ? (void)std::copy_n(BlendFactors, std::size(f), f) : (void)std::fill_n(f, std::size(f), 1.0f);
     if (Bundled() && Record([=](auto *l) { l->OMSetBlendFactor(f); }))
+      return;
+    if (memcmp(blend_factor_, f, sizeof(f)) == 0)
       return;
     std::copy_n(f, std::size(f), blend_factor_);
     dirty_state_.set(DirtyState::BlendFactor);
@@ -2816,7 +2928,10 @@ public:
   RSSetDepthBias(FLOAT DepthBias, FLOAT DepthBiasClamp, FLOAT SlopeScaledDepthBias) {
     if (Bundled() && Record([=](auto *l) { l->RSSetDepthBias(DepthBias, DepthBiasClamp, SlopeScaledDepthBias); }))
       return;
-    depth_bias_ = {DepthBias, DepthBiasClamp, SlopeScaledDepthBias};
+    std::array<FLOAT, 3> next{DepthBias, DepthBiasClamp, SlopeScaledDepthBias};
+    if (depth_bias_ && memcmp(depth_bias_->data(), next.data(), sizeof(next)) == 0)
+      return;
+    depth_bias_ = next;
     dirty_state_.set(DirtyState::GraphicsPipelineState);
   }
 
@@ -2867,10 +2982,17 @@ public:
     // the vertex buffer table has an entry for each slot the pipeline reads, and is bound to the stages above
     if (!pso_graphics_ || pso_graphics_->slot_mask != graphics_pso->slot_mask)
       dirty_state_.set(DirtyState::VertexBuffer);
-    if (!pso_graphics_ || pso_graphics_->forced_sample_count != graphics_pso->forced_sample_count ||
-        ((pso_graphics_->rtv_mask ^ graphics_pso->rtv_mask) & ((1u << num_rtvs) - 1)) ||
-        (dsv.Texture && ((pso_graphics_->dsv_mask ^ graphics_pso->dsv_mask) &
-                         DepthStencilPlanarFlags(dsv.Texture->pixelFormat(dsv.View)))))
+    // a pass has the targets its first pipeline writes (PreDraw). a pipeline that writes no other target draws in it
+    // and leaves the rest of them alone (RenderTargets); one that writes a target the pass lacks starts the next
+    bool restart = !pso_graphics_ || pso_graphics_->forced_sample_count != graphics_pso->forced_sample_count;
+    if (auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+        !restart && pass && pass->type == EncoderType::Render) {
+      for (unsigned i = 0; i < num_rtvs; i++)
+        restart |= (graphics_pso->rtv_mask & (1u << i)) && rtvs[i].Texture && !pass->colors[i].attachment;
+      restart |= dsv.Texture && (graphics_pso->dsv_mask & DepthStencilPlanarFlags(dsv.Texture->pixelFormat(dsv.View)) &
+                                 ~pass->dsv_planar_flags);
+    }
+    if (restart)
       allocator_->InvalidateCurrentPass();
     if (graphics_pso->shader_blend)
       dirty_state_.set(DirtyState::BlendFactor);
@@ -2902,6 +3024,25 @@ public:
     return texture && std::ranges::find(targets_, texture) != targets_.end();
   }
 
+  // an aliasing barrier in a render pass whose draws wrote nothing but its targets, naming none of them, keeps the pass
+  // going: a resource it activates is none of the targets, which the draws after it go on writing, and the memory it
+  // takes was written by work before the pass (OrderingPoint orders the open pass after it) or is a target's, stored
+  // when the pass ends. one that names a target, or follows a draw's UAV or stream output writes, ends the pass
+  bool
+  KeptByAliasing(const D3D12_RESOURCE_BARRIER &barrier) {
+    auto pass = allocator_->encoder_current;
+    if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_ALIASING || !pass || pass->type != EncoderType::Render ||
+        pass != targets_pass_ || pass == uav_draw_pass_ || !KeepsAliasedPasses())
+      return false;
+    return !PassWrote(barrier.Aliasing.pResourceBefore) && !PassWrote(barrier.Aliasing.pResourceAfter);
+  }
+
+  static bool
+  KeepsAliasedPasses() {
+    static const bool keeps = env::getEnvVar("MULLION_D3D12_ALIAS_KEEPS_PASS") != "0";
+    return keeps;
+  }
+
   // passes are already ordered by the queue's fence (each waits for the one before), so a barrier matters only inside
   // a pass, where draws and dispatches run unordered. one that orders writes a draw made (UAV, render target, depth,
   // stream output) or aliases memory ends the render pass, and the next draw opens one that loads what this one
@@ -2921,7 +3062,30 @@ public:
 
   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
     WriteMarkers();
-    OrderingPoint();
+    constexpr auto pixels = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE |
+                            D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    // the first half of a split barrier orders nothing: the resource is not used until the second half, which orders
+    // the work before the first after it ("Split Barriers", D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
+    auto begins = [](const D3D12_RESOURCE_BARRIER &barrier) {
+      return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
+             (barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY);
+    };
+    constexpr auto write_states = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
+                                  D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_STREAM_OUT |
+                                  D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST |
+                                  D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+    auto read_to_read = [&](const D3D12_RESOURCE_BARRIER &barrier) {
+      return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
+             barrier.Transition.StateBefore != D3D12_RESOURCE_STATE_COMMON &&
+             !(barrier.Transition.StateBefore & write_states) && !(barrier.Transition.StateAfter & write_states);
+    };
+    auto no_order = [&](const D3D12_RESOURCE_BARRIER &barrier) { return begins(barrier) || read_to_read(barrier); };
+    if (!std::ranges::all_of(std::span(barriers, Count), no_order))
+      OrderingPoint(std::ranges::any_of(std::span(barriers, Count), [&](auto &barrier) {
+        auto after = barrier.Transition.StateAfter;
+        return !no_order(barrier) &&
+               (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !after || (after & ~pixels));
+      }));
     constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, draw_writes = uav | D3D12_RESOURCE_STATE_RENDER_TARGET |
                        D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_STREAM_OUT;
     // Metal orders passes that reach one memory through a reserved buffer and through another resource only with
@@ -2930,6 +3094,16 @@ public:
           return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
         }) && device_->HasSparseBuffers()) {
       va_found_ = nullptr;
+      // in a pass that keeps going, the work before it and its draws before the barrier are ordered before its draws
+      // after it, and what it stores before the work after it: one Settle before the pass and one after it, however
+      // many barriers it has (Starfield's 300 a frame were as many passes, each loading and storing its targets)
+      if (std::ranges::all_of(std::span(barriers, Count), [&](auto &barrier) { return KeptByAliasing(barrier); })) {
+        clears_.clear();
+        named_.clear();
+        allocator_->encoder_current->late = false;
+        allocator_->SettleAround();
+        return;
+      }
       clears_.clear();
       named_.clear();
       allocator_->InvalidateCurrentPass();
@@ -2953,8 +3127,12 @@ public:
         BarrierNames(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ? barrier.Transition.pResource
                      : barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV      ? barrier.UAV.pResource
                                                                             : nullptr);
-      if (ordered)
+      if (ordered || begins(barrier))
         continue;
+      if (KeptByAliasing(barrier)) {
+        allocator_->encoder_current->late = false;
+        continue;
+      }
       // a UAV barrier orders UAV accesses alone: a render pass whose draws used none keeps going, as a dispatch's would
       if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && allocator_->encoder_current &&
           allocator_->encoder_current->type == EncoderType::Render &&
@@ -3255,12 +3433,102 @@ public:
       allocator_->clear_rtv_.end();
       return;
     }
+    // If we are inside an active render pass that already has draws and binds this exact DSV with
+    // other attachments (e.g. color or depth), clearing stencil-only in-pass via a fullscreen triangle
+    // avoids ending and restarting the TBDR render pass (preventing full color+depth store/load traffic).
+    static const bool inpass_stencil_clear = env::getEnvVar("MULLION_INPASS_STENCIL_CLEAR") != "0";
+    if (inpass_stencil_clear && CheckedFlags == D3D12_CLEAR_FLAG_STENCIL && !predication_region_ && active_queries_.empty() &&
+        active_statistics_.empty() && allocator_->encoder_current &&
+        allocator_->encoder_current->type == EncoderType::Render) {
+      auto render = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+      auto &dsv_view = AttachmentDesc.Texture->view(AttachmentDesc.View);
+      bool has_other_attachment = bool(render->depth.attachment);
+      for (unsigned i = 0; !has_other_attachment && i < 8; i++)
+        has_other_attachment = bool(render->colors[i].attachment);
+      if (has_other_attachment && !render->rasterless && !render->use_visibility_result &&
+          !(render->dsv_readonly_flags & D3D12_DSV_FLAG_READ_ONLY_STENCIL) &&
+          render->stencil.attachment.ptr() == &dsv_view && render->cmd_head.next.ptr != nullptr &&
+          render->render_target_array_length <= 1 && AttachmentDesc.Texture->arrayLength(AttachmentDesc.View) <= 1 &&
+          render->viewports + 1 <= WMT::kPassRectangles && render->scissors + 1 <= WMT::kPassRectangles) {
+        std::array<WMTPixelFormat, 8> color_formats{};
+        color_formats.fill(WMTPixelFormatInvalid);
+        for (unsigned i = 0; i < 8; i++) {
+          if (render->colors[i].attachment && i < num_rtvs && rtvs[i].Texture)
+            color_formats[i] = rtvs[i].Texture->pixelFormat(rtvs[i].View);
+        }
+        auto dsv_fmt = AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View);
+        auto depth_fmt = render->depth.attachment ? dsv_fmt : WMTPixelFormatInvalid;
+        auto pso = device_->GetLib().InPassStencilClearPipeline(
+            color_formats, depth_fmt, dsv_fmt, AttachmentDesc.Texture->sampleCount()
+        );
+        if (pso) {
+          auto &cmd_pso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
+          cmd_pso.type = WMTRenderCommandSetPSO;
+          cmd_pso.pso = pso;
+
+          auto &cmd_ds = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthstencilstate>();
+          cmd_ds.type = WMTRenderCommandSetDepthStencilState;
+          cmd_ds.depth_stencil_state = device_->GetLib().ClearDepthStencilState(D3D12_CLEAR_FLAG_STENCIL);
+
+          auto &cmd_rs = allocator_->EncodeRenderCommand<wmtcmd_render_setrasterizerstate>();
+          cmd_rs.type = WMTRenderCommandSetRasterizerState;
+          cmd_rs.cull_mode = WMTCullModeNone;
+          cmd_rs.depth_clip_mode = WMTDepthClipModeClip;
+          cmd_rs.fill_mode = WMTTriangleFillModeFill;
+          cmd_rs.depth_bias = 0.0f;
+          cmd_rs.depth_bias_clamp = 0.0f;
+          cmd_rs.scole_scale = 0.0f;
+          cmd_rs.winding = WMTWindingClockwise;
+
+          auto &cmd_sref = allocator_->EncodeRenderCommand<wmtcmd_render_setstencilref>();
+          cmd_sref.type = WMTRenderCommandSetStencilRef;
+          cmd_sref.stencil_ref = Stencil;
+          cmd_sref.back_stencil_ref = Stencil;
+
+          auto vp = allocator_->AllocateCommandData<WMTViewport>(1);
+          vp[0] = {0.0, 0.0, double(render->render_target_width), double(render->render_target_height), 0.0, 1.0};
+          auto &cmd_vp = allocator_->EncodeRenderCommand<wmtcmd_render_setviewports>();
+          cmd_vp.type = WMTRenderCommandSetViewports;
+          cmd_vp.viewports.set(vp);
+          cmd_vp.viewport_count = 1;
+          render->viewports += 1;
+
+          auto sc = allocator_->AllocateCommandData<WMTScissorRect>(1);
+          sc[0] = {0, 0, render->render_target_width, render->render_target_height};
+          auto &cmd_sc = allocator_->EncodeRenderCommand<wmtcmd_render_setscissorrects>();
+          cmd_sc.type = WMTRenderCommandSetScissorRects;
+          cmd_sc.scissor_rects.set(sc);
+          cmd_sc.rect_count = 1;
+          render->scissors += 1;
+
+          auto &cmd_draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw>();
+          cmd_draw.type = WMTRenderCommandDraw;
+          cmd_draw.primitive_type = WMTPrimitiveTypeTriangle;
+          cmd_draw.vertex_start = 0;
+          cmd_draw.vertex_count = 3;
+          cmd_draw.base_instance = 0;
+          cmd_draw.instance_count = 1;
+
+          dirty_state_.set(
+              DirtyState::GraphicsPipelineState, DirtyState::Viewport, DirtyState::ScissorRect, DirtyState::StencilRef
+          );
+          return;
+        }
+      }
+    }
     auto encoder_info = JoinableClear(AttachmentDesc);
     if (encoder_info && (encoder_info->depth.attachment || encoder_info->stencil.attachment ||
                          ClearTextures(encoder_info, AttachmentDesc.Texture)))
       encoder_info = nullptr;
-    if (!encoder_info)
+    if (!encoder_info) {
       encoder_info = StartClearPass(AttachmentDesc);
+    } else if (AttachmentDesc.Texture) {
+      const Texture *tex = AttachmentDesc.Texture;
+      if (encoder_info->overlap == PassOverlap::Independent &&
+          std::ranges::find(overlap_targets_, tex) != overlap_targets_.end())
+        encoder_info->overlap = PassOverlap::Shared;
+      overlap_targets_.push_back(tex);
+    }
     if (!clears_.empty() && clears_.back().pass == encoder_info)
       clears_.back().textures.back() = AttachmentDesc.Texture;
     if (CheckedFlags & D3D12_CLEAR_FLAG_DEPTH) {
@@ -3322,6 +3590,12 @@ public:
     if (!encoder_info) {
       encoder_info = StartClearPass(AttachmentDesc);
       slot = 0;
+    } else if (AttachmentDesc.Texture) {
+      const Texture *tex = AttachmentDesc.Texture;
+      if (encoder_info->overlap == PassOverlap::Independent &&
+          std::ranges::find(overlap_targets_, tex) != overlap_targets_.end())
+        encoder_info->overlap = PassOverlap::Shared;
+      overlap_targets_.push_back(tex);
     }
     if (!clears_.empty() && clears_.back().pass == encoder_info)
       clears_.back().textures[slot] = AttachmentDesc.Texture;
@@ -3345,6 +3619,8 @@ public:
     clear->render_target_width = Desc.Width;
     clear->render_target_height = Desc.Height;
     clear->clear_sample_count = Desc.Texture->sampleCount();
+    const Texture *tex = Desc.Texture;
+    Overlap(clear, {&tex, 1});
     allocator_->InvalidateCurrentPass();
     clear_joinable_ = true;
     clears_.push_back({clear});
@@ -3383,7 +3659,10 @@ public:
     if (Value != (Value & 0xff) * 0x01010101u || View.buffer->current()->sparse_tile_bytes ||
         (allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Compute))
       return false;
-    UINT element_stride = View.slice.byteLength / (View.slice.elementCount * sizeof(uint32_t));
+    if (!View.slice.elementCount || View.slice.byteLength < sizeof(uint32_t))
+      return true;
+    UINT element_stride =
+        std::max<UINT>(1u, UINT(View.slice.byteLength / (uint64_t(View.slice.elementCount) * sizeof(uint32_t))));
     int64_t first = View.slice.byteOffset >> 2, words = View.slice.byteLength >> 2;
     D3D12_RECT whole{0, 0, (LONG)(words / element_stride), 1};
     for (auto &rect : RectCount ? std::span(pRects, RectCount) : std::span(&whole, 1)) {
@@ -3489,7 +3768,12 @@ public:
     switch (Descriptor.type) {
     case ShaderVisibleDescriptorType::UAVBuffer: {
       auto &slice = Descriptor.UAVBuffer.slice;
-      element_stride = slice.byteLength / (slice.elementCount * sizeof(uint32_t));
+      if (!slice.elementCount || slice.byteLength < sizeof(uint32_t)) {
+        width = 0;
+        break;
+      }
+      element_stride =
+          std::max<UINT>(1u, UINT(slice.byteLength / (uint64_t(slice.elementCount) * sizeof(uint32_t))));
       first = slice.byteOffset / sizeof(uint32_t);
       width = slice.byteLength / sizeof(uint32_t) / element_stride;
       break;
@@ -3602,9 +3886,74 @@ public:
     ClearUAVRectangles(Descriptor, RectCount, pRects);
   };
 
+  // DiscardResource of a whole texture: its contents are undefined from here (ID3D12GraphicsCommandList::
+  // DiscardResource), so the render pass that drew it last, with nothing after it, stores none of it (an MSAA target
+  // resolved in that pass resolves without storing its samples), and the next one loads none. a discard of rectangles
+  // or of some subresources does nothing, as before
   void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *pResource, const D3D12_DISCARD_REGION *pRegion) {
-    // do nothing for now
+    auto resource = static_cast<MTLD3D12Resource *>(pResource);
+    if (!resource || !resource->texture || Bundled() || !DiscardsTextures())
+      return;
+    if (pRegion) {
+      auto desc = resource->GetDesc();
+      MTL_DXGI_FORMAT_DESC format;
+      UINT planes = 1;
+      if (SUCCEEDED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc.Format, format)))
+        planes = DepthStencilPlanarFlags(WMTPixelFormat(ORIGINAL_FORMAT(format.PixelFormat))) == 3 ? 2
+                 : (format.Flag & MTL_DXGI_FORMAT_VIDEO_PLANAR)                                    ? format.PlanarCount
+                                                                                                   : 1;
+      UINT all = desc.MipLevels * (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc.DepthOrArraySize) *
+                 std::max(planes, 1u);
+      if (pRegion->NumRects || pRegion->FirstSubresource || pRegion->NumSubresources < all)
+        return;
+    }
+    DiscardTexture(resource->texture.ptr());
   };
+
+  // MULLION_D3D12_DISCARDS (on unless 0, read once): DiscardResource and the render passes' discarding accesses store
+  // and load nothing of what they discard
+  static bool
+  DiscardsTextures() {
+    static const bool discards = env::getEnvVar("MULLION_D3D12_DISCARDS") != "0";
+    return discards;
+  }
+
+  void
+  DiscardTexture(Texture *texture) {
+    const TextureAllocation *allocation = texture->current();
+    auto uses = [&](const EncoderData *encoder) {
+      if (!encoder || encoder->type != EncoderType::Render)
+        return false;
+      auto pass = static_cast<const RenderEncoderData *>(encoder);
+      auto of = [&](const TextureViewRef &view) { return view && view->allocation == allocation; };
+      return std::ranges::any_of(pass->colors, [&](auto &color) { return of(color.attachment); }) ||
+             of(pass->depth.attachment) || of(pass->stencil.attachment);
+    };
+    // a pass that draws to it still ends here: what it drew is discarded, and a draw after starts the next
+    if (uses(allocator_->encoder_current))
+      allocator_->InvalidateCurrentPass();
+    if (!allocator_->encoder_current && uses(allocator_->encoder_last)) {
+      auto pass = static_cast<RenderEncoderData *>(allocator_->encoder_last);
+      for (auto &color : pass->colors)
+        if (color.attachment && color.attachment->allocation == allocation) {
+          if (color.store_action == WMTStoreActionStore)
+            color.store_action = WMTStoreActionDontCare;
+          else if (color.store_action == WMTStoreActionStoreAndMultisampleResolve)
+            color.store_action = WMTStoreActionMultisampleResolve;
+        }
+      if (pass->depth.attachment && pass->depth.attachment->allocation == allocation &&
+          pass->depth.store_action == WMTStoreActionStore)
+        pass->depth.store_action = WMTStoreActionDontCare;
+      if (pass->stencil.attachment && pass->stencil.attachment->allocation == allocation &&
+          pass->stencil.store_action == WMTStoreActionStore)
+        pass->stencil.store_action = WMTStoreActionDontCare;
+    }
+    if (discard_last_ != allocator_->encoder_last || discard_current_ != allocator_->encoder_current)
+      discarded_.clear();
+    discarded_.push_back(allocation);
+    discard_last_ = allocator_->encoder_last;
+    discard_current_ = allocator_->encoder_current;
+  }
 
   void STDMETHODCALLTYPE
   BeginQuery(ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT Index) {
@@ -3850,6 +4199,14 @@ public:
     EndPredication();
     if (!pBuffer)
       return;
+    // the kernel of a region that begins in a render pass whose draws wrote nothing but its targets goes before the
+    // pass, which keeps going: nothing in it can have written the predicate, and the pass is ordered after the kernel
+    // as after the work before it (OrderingPoint). 100 regions of a frame were 100 passes, each loading and storing
+    // its targets
+    auto render = allocator_->encoder_current;
+    bool before = render && render->type == EncoderType::Render && render != uav_draw_pass_ && HoistsPredicates();
+    if (before)
+      allocator_->encoder_current = nullptr;
     StartComputePass();
     auto [mapped, offset] = allocator_->AllocateGPUHeap(sizeof(PredicationRegion), alignof(PredicationRegion));
     if (allocator_->records_) {
@@ -3878,7 +4235,17 @@ public:
     cmd_dispatch.type = WMTComputeCommandDispatch;
     cmd_dispatch.size = {1, 1, 1};
     allocator_->InvalidateCurrentPass();
+    if (before) {
+      allocator_->encoder_current = render;
+      render->late = false;
+    }
   };
+
+  static bool
+  HoistsPredicates() {
+    static const bool hoists = env::getEnvVar("MULLION_D3D12_HOIST_PREDICATES") != "0";
+    return hoists;
+  }
 
   // a marker is an instant, between passes or inside one, which no pass is named by
   void STDMETHODCALLTYPE SetMarker(UINT Metadata, const void *data, UINT size) {};
@@ -4139,7 +4506,7 @@ public:
       cmd->geometry_max_warps = std::min<uint64_t>(
           get_gs_max_object_threadgroups(
               topology_, pso_graphics_->vertex_registers, pso_graphics_->mesh_instances, -1ull,
-              device_->mesh_bytes_per_draw
+              device_->mesh_bytes_per_draw, pso_graphics_->gs_mesh_invocations
           ),
           UINT32_MAX
       );
@@ -4198,7 +4565,7 @@ public:
     auto draws = allocator_->ArgumentsAt(cmd->draws), roots = allocator_->ArgumentsAt(cmd->rootsig_qwords),
          samplers = allocator_->ArgumentsAt(cmd->static_samplers), vertices = allocator_->ArgumentsAt(cmd->vertex_buffer),
          counts = allocator_->ArgumentsAt(cmd->statistics), targets = allocator_->ArgumentsAt(cmd->so_targets);
-    WMTSize object{cmd->geometry_threads, 1, 1}, mesh{1, 1, 1};
+    WMTSize object{cmd->geometry_threads, 1, 1}, mesh{pso_graphics_->gs_mesh_invocations, 1, 1};
     // a mesh function alone takes the warps as mesh threadgroups, and what the object stage reads (MeshOnly)
     bool mesh_only = geometry && MeshOnly();
     auto stage = mesh_only ? WMTRenderCommandSetMeshBuffer : WMTRenderCommandSetObjectBuffer;
@@ -4616,6 +4983,26 @@ public:
     D3D12_CPU_DESCRIPTOR_HANDLE targets[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
     UINT target_count = 0;
     pass_resolves_.clear();
+    pass_discards_.clear();
+    // a view's texture, and the textures the pass discards as it begins (DiscardTexture, after its clears)
+    auto texture_of = [&](D3D12_CPU_DESCRIPTOR_HANDLE handle) -> Texture * {
+      auto [Heap, Index] = GetRenderTargetHeap(device_, handle);
+      return Heap ? Heap->GetRenderTarget(Index).Texture : nullptr;
+    };
+    std::vector<Texture *> begin_discards;
+    auto discards = [&](const D3D12_RENDER_PASS_BEGINNING_ACCESS &begin, const D3D12_RENDER_PASS_ENDING_ACCESS &end,
+                        D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+      if (!DiscardsTextures() || (Flags & (D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS | D3D12_RENDER_PASS_FLAG_RESUMING_PASS)))
+        return;
+      auto texture = texture_of(handle);
+      if (!texture)
+        return;
+      if (begin.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD)
+        begin_discards.push_back(texture);
+      if (end.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD ||
+          (end.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE && !end.Resolve.PreserveResolveSource))
+        pass_discards_.push_back(texture);
+    };
     auto resolve = [&](const D3D12_RENDER_PASS_ENDING_ACCESS &end) {
       if (end.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE)
         for (auto &sub : std::span(end.Resolve.pSubresourceParameters, end.Resolve.SubresourceCount))
@@ -4635,6 +5022,31 @@ public:
       if (bound(pRenderTargets[i].BeginningAccess, false))
         targets[target_count++] = pRenderTargets[i].cpuDescriptor;
       resolve(pRenderTargets[i].EndingAccess);
+      discards(pRenderTargets[i].BeginningAccess, pRenderTargets[i].EndingAccess, pRenderTargets[i].cpuDescriptor);
+    }
+    // a depth stencil buffer's planes are one texture: it is discarded where both are, or the format has one
+    if (pDepthStencil) {
+      auto planes = [&] {
+        auto texture = texture_of(pDepthStencil->cpuDescriptor);
+        return texture ? DepthStencilPlanarFlags(texture->pixelFormat()) : 0u;
+      }();
+      auto &db = pDepthStencil->DepthBeginningAccess, &sb = pDepthStencil->StencilBeginningAccess;
+      auto &de = pDepthStencil->DepthEndingAccess, &se = pDepthStencil->StencilEndingAccess;
+      auto discarding_begin = [](auto &b) { return b.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD; };
+      auto discarding_end = [](auto &e) {
+        return e.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD ||
+               (e.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE && !e.Resolve.PreserveResolveSource);
+      };
+      bool depth = planes & 1, stencil = planes & 2;
+      D3D12_RENDER_PASS_BEGINNING_ACCESS begin{};
+      D3D12_RENDER_PASS_ENDING_ACCESS end{};
+      if ((!depth || discarding_begin(db)) && (!stencil || discarding_begin(sb)) && planes)
+        begin.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD;
+      if ((!depth || discarding_end(de)) && (!stencil || discarding_end(se)) && planes) {
+        end.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE;
+        end.Resolve.PreserveResolveSource = FALSE;
+      }
+      discards(begin, end, pDepthStencil->cpuDescriptor);
     }
     bool depth_stencil = pDepthStencil &&
                          (bound(pDepthStencil->DepthBeginningAccess, Flags & D3D12_RENDER_PASS_FLAG_BIND_READ_ONLY_DEPTH) ||
@@ -4648,8 +5060,11 @@ public:
         ClearRenderTargetView(
             pRenderTargets[i].cpuDescriptor, pRenderTargets[i].BeginningAccess.Clear.ClearValue.Color, 0, nullptr
         );
-    if (!pDepthStencil)
+    if (!pDepthStencil) {
+      for (auto texture : begin_discards)
+        DiscardTexture(texture);
       return;
+    }
     auto &depth = pDepthStencil->DepthBeginningAccess, &stencil = pDepthStencil->StencilBeginningAccess;
     auto flags = (depth.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR ? D3D12_CLEAR_FLAG_DEPTH : 0) |
                  (stencil.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR ? D3D12_CLEAR_FLAG_STENCIL : 0);
@@ -4660,6 +5075,8 @@ public:
       );
     resolve(pDepthStencil->DepthEndingAccess);
     resolve(pDepthStencil->StencilEndingAccess);
+    for (auto texture : begin_discards)
+      DiscardTexture(texture);
   }
 
   void STDMETHODCALLTYPE
@@ -4670,6 +5087,9 @@ public:
           const_cast<D3D12_RECT *>(&sub.SrcRect), r.Format, r.ResolveMode
       );
     pass_resolves_.clear();
+    for (auto texture : pass_discards_)
+      DiscardTexture(texture);
+    pass_discards_.clear();
     // the pass's targets "are not propagated out to the Command List": a draw after it has none
     OMSetRenderTargets(0, nullptr, FALSE, nullptr);
   }
@@ -5291,7 +5711,18 @@ public:
     pso.threadgroup_size = {device_->GetSIMDWidth(), 1, 1};
     // the next compute dispatch binds its own pipeline again
     dirty_state_.set(DirtyState::ComputePipelineState);
-    BindComputeRootArguments();
+    if (rootsig_compute_) {
+      BindComputeRootArguments();
+    } else {
+      // A pipeline with only local root signatures still runs dispatch_rays with both global buffers bound.
+      for (auto index : {SM50_BINDING_INDEX_ROOT_ARGUMENTS, SM50_BINDING_INDEX_STATIC_SAMPLERS}) {
+        auto &binding = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
+        binding.type = WMTComputeCommandSetBuffer;
+        binding.buffer = device_->GetNullBufferHandle();
+        binding.offset = 0;
+        binding.index = index;
+      }
+    }
     auto &functions = allocator_->EncodeComputeCommand<wmtcmd_compute_setvisiblefunctiontable>();
     functions.type = WMTComputeCommandSetVisibleFunctionTable;
     functions.table = table;
@@ -5384,7 +5815,26 @@ public:
   Barrier(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) {
     WriteMarkers();
     barrier_serial_++;
-    OrderingPoint();
+    constexpr auto pixels =
+        D3D12_BARRIER_SYNC_PIXEL_SHADING | D3D12_BARRIER_SYNC_DEPTH_STENCIL | D3D12_BARRIER_SYNC_RENDER_TARGET;
+    // the first half of a split barrier (SyncAfter SPLIT) orders nothing: its second half (SyncBefore SPLIT) orders
+    // the work before the first after it (Enhanced Barriers, "Split barriers")
+    auto sync_after = [](const D3D12_BARRIER_GROUP &group, UINT32 i) {
+      return group.Type == D3D12_BARRIER_TYPE_GLOBAL    ? group.pGlobalBarriers[i].SyncAfter
+             : group.Type == D3D12_BARRIER_TYPE_TEXTURE ? group.pTextureBarriers[i].SyncAfter
+                                                        : group.pBufferBarriers[i].SyncAfter;
+    };
+    bool vertices = false, orders = false;
+    for (auto &group : std::span(pBarrierGroups, NumBarrierGroups))
+      for (UINT32 i = 0; i < group.NumBarriers; i++) {
+        auto after = sync_after(group, i);
+        if (after == D3D12_BARRIER_SYNC_SPLIT)
+          continue;
+        orders = true;
+        vertices |= !after || (after & ~pixels);
+      }
+    if (orders)
+      OrderingPoint(vertices);
     // an access to or from NO_ACCESS hands memory from one resource to another that aliases it (Enhanced Barriers,
     // Resource Aliasing), after which another may take the addresses. once a reserved buffer exists, an access from
     // NO_ACCESS, which makes a resource the one that uses the memory, is ordered as ResourceBarrier orders an ALIASING
@@ -5432,7 +5882,7 @@ public:
         if (!clears_.empty())
           BarrierNames(resource);
         BarrierLeaves(resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATES(0));
-        if (!ordered)
+        if (!ordered && sync_after(group, i) != D3D12_BARRIER_SYNC_SPLIT)
           ordered = Order(any(before, draw_writes) && PassWrote(resource), any(before, uav) || any(after, uav));
       }
   }
@@ -5443,12 +5893,21 @@ public:
     Destroy() final {
       delete this;
     }
-    std::array<uint32_t, 14> key{};
+    std::array<uint32_t, 15> key{};
     Rc<TemporalScaler> temporal;
     Rc<DenoisedScaler> denoised;
     // display-resolution motion vectors brought to the input resolution (DownscaleMotion)
     WMT::Reference<WMT::Texture> motion;
+    // what MetalFX's temporal scaler takes on the device, asked when the cache is made
+    WMTFXTemporalScalerSupport support{};
+    Rc<FrameInterpolator> interpolator;
   };
+
+  // where content of `size` texels that starts at `offset` starts in a texture of `extent`: as far in as it fits
+  static uint32_t
+  ContentOffset(uint32_t offset, uint32_t size, uint32_t extent) {
+    return size >= extent ? 0 : std::min(offset, extent - size);
+  }
 
   // MetalFX reads motion vectors at the input resolution, in its pixels: those DLSS was given at the output resolution
   // (MotionVectorInDisplayRes) are read at each input pixel's place, scaled to pixels by `scale` and then to the input
@@ -5508,22 +5967,10 @@ public:
     }
   }
 
-  // the float format MetalFX reads motion vectors as: DLSS takes them as floats, held as such or, in a typeless
-  // resource, as unsigned integers. normalized or signed integer motion vectors hold no float to read
+  // a reactive mask as MetalFX reads it: a value from 0 to 1, held in a typeless resource as unsigned integers
   static WMTPixelFormat
-  MotionVectorFormat(WMTPixelFormat format) {
-    switch (format) {
-    case WMTPixelFormatRG16Uint:
-    case WMTPixelFormatRG16Float:
-      return WMTPixelFormatRG16Float;
-    case WMTPixelFormatRG32Uint:
-    case WMTPixelFormatRG32Float:
-      return WMTPixelFormatRG32Float;
-    case WMTPixelFormatRGBA16Float:
-      return WMTPixelFormatRGBA16Float;
-    default:
-      return WMTPixelFormatInvalid;
-    }
+  ReactiveMaskFormat(WMTPixelFormat format) {
+    return format == WMTPixelFormatR8Uint ? WMTPixelFormatR8Unorm : ScalarFloatFormat(format);
   }
 
   // the pass, after everything before it and before everything after it
@@ -5538,15 +5985,54 @@ public:
     return pass;
   }
 
+  static bool
+  UpscaleImage(const Texture *texture) {
+    return texture && texture->textureType() == WMTTextureType2D && texture->sampleCount() == 1;
+  }
+
+  static bool
+  UpscaleSize(const Texture *texture, const Texture *reference) {
+    return UpscaleImage(texture) && texture->width() == reference->width() && texture->height() == reference->height();
+  }
+
+  static bool
+  UpscaleValues(float exposure, float scale_x, float scale_y, float jitter_x, float jitter_y) {
+    return std::isfinite(exposure) && exposure > 0 && std::isfinite(scale_x) && std::isfinite(scale_y) &&
+           std::isfinite(jitter_x) && std::isfinite(jitter_y);
+  }
+
+  static void
+  UpscaleUnusual(bool unusual, unsigned which, const char *what) {
+    static std::atomic<unsigned> logged{0};
+    if (unusual && !(logged.fetch_or(1u << which) & (1u << which)))
+      WARN("TemporalUpscale: upscaling ", what, " (logged once)");
+  }
+
   HRESULT
   TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D12_DESC *pDesc, IMTLD3D12Upscaler **ppCache) {
     if (!pDesc || !ppCache)
       return E_INVALIDARG;
     auto color = UpscaleTexture(pDesc->Color), output = UpscaleTexture(pDesc->Output),
          depth = UpscaleTexture(pDesc->Depth), motion = UpscaleTexture(pDesc->MotionVector),
-         exposure = UpscaleTexture(pDesc->ExposureTexture);
+         exposure = UpscaleTexture(pDesc->ExposureTexture), reactive = UpscaleTexture(pDesc->ReactiveMask);
     if (!color || !output || !depth || !motion)
       return E_INVALIDARG;
+    // inputs DLSS would not be given are still upscaled, as they were before these checks: a game's ray traced
+    // frame (Minecraft's) gives one of them and came out black when the upscale was refused. each is logged once
+    const auto *motion_size = pDesc->MotionVectorInDisplayRes ? output : color;
+    UpscaleUnusual(!UpscaleImage(color) || !UpscaleImage(output), 0, "a color or output texture that is not one 2D image");
+    UpscaleUnusual(color == output, 1, "the same texture as input and output");
+    UpscaleUnusual(!UpscaleSize(depth, color), 2, "depth of another size than the color");
+    UpscaleUnusual(!UpscaleSize(motion, motion_size), 3, "motion vectors of another size than they are marked");
+    UpscaleUnusual(output->width() < color->width() || output->height() < color->height(), 4,
+                   "an output smaller than the color");
+    UpscaleUnusual(pDesc->InputContentWidth > color->width() || pDesc->InputContentHeight > color->height(), 5,
+                   "content larger than the color texture");
+    UpscaleUnusual(pDesc->ExposureTexture && (!UpscaleImage(exposure) || exposure->width() != 1 || exposure->height() != 1),
+                   6, "an exposure texture larger than one texel");
+    UpscaleUnusual(!UpscaleValues(pDesc->PreExposure, pDesc->MotionVectorScaleX, pDesc->MotionVectorScaleY,
+                                  pDesc->JitterOffsetX, pDesc->JitterOffsetY),
+                   7, "a pre-exposure, motion scale or jitter that is not a finite number (pre-exposure above 0)");
     auto motion_format = MotionVectorFormat(motion->pixelFormat());
     // DLSS reads motion vectors through their format ("DLSS uses formatted reads so should handle most input buffer
     // formats", DLSS Programming Guide 3.3): those in one MetalFX does not take, which a shader reads as floats, are
@@ -5557,19 +6043,47 @@ public:
       ERR("TemporalUpscale: motion vectors of format ", motion->pixelFormat(), " are not supported");
       return E_INVALIDARG;
     }
-    // motion vectors at the output resolution are brought to the input's (DownscaleMotion), as 32-bit floats
-    bool display_motion = pDesc->MotionVectorInDisplayRes && device_->downscale_motion &&
-                          (motion->width() != color->width() || motion->height() != color->height());
+    auto cache = static_cast<UpscalerCache *>(*ppCache);
+    if (!cache) {
+      *ppCache = cache = new UpscalerCache;
+      cache->support = device_->GetMTLDevice().temporalScalerSupport();
+    }
+    // motion vectors at the output resolution are read there by MetalFX where it reads them so (macOS 27).
+    // elsewhere, or with the option
+    // metalfx.outputResolutionMotionVectors off, they are brought to the input's (DownscaleMotion), as 32-bit floats
+    static const bool output_motion =
+        Config::getInstance().getOption<bool>("metalfx.outputResolutionMotionVectors", true);
+    bool at_output = pDesc->MotionVectorInDisplayRes &&
+                     (motion->width() != color->width() || motion->height() != color->height());
+    bool native_motion = at_output && output_motion && cache->support.output_resolution_motion_vectors &&
+                         motion_format != WMTPixelFormatInvalid && motion->width() == output->width() &&
+                         motion->height() == output->height();
+    bool display_motion = at_output && !native_motion && device_->downscale_motion;
     bool motion_pass = display_motion || formatted;
     auto scaler_motion_format = motion_pass ? WMTPixelFormatRG32Float : motion_format;
     // the pass writes the input resolution's motion vectors, or as many as it reads where they are at it already
     uint32_t pass_width = !motion_pass ? 0 : display_motion ? color->width() : motion->width(),
              pass_height = !motion_pass ? 0 : display_motion ? color->height() : motion->height();
     auto depth_format = ScalarFloatFormat(depth->pixelFormat());
-    auto cache = static_cast<UpscalerCache *>(*ppCache);
-    if (!cache)
-      *ppCache = cache = new UpscalerCache;
-    std::array<uint32_t, 14> key{1,
+    // the content, which takes the rest of the color's texture from where it starts where no size is given
+    uint32_t content_width = pDesc->InputContentWidth
+                                 ? pDesc->InputContentWidth
+                                 : color->width() - std::min(pDesc->ColorOffsetX, color->width() - 1),
+             content_height = pDesc->InputContentHeight
+                                  ? pDesc->InputContentHeight
+                                  : color->height() - std::min(pDesc->ColorOffsetY, color->height() - 1);
+    // a reactive mask that holds the content is read: one of another kind or smaller is left out, as DLSS without one
+    if (reactive &&
+        (!UpscaleImage(reactive) || reactive->width() < content_width || reactive->height() < content_height ||
+         IsIntegerFormat(ReactiveMaskFormat(reactive->pixelFormat())))) {
+      static std::atomic_flag warned;
+      if (!warned.test_and_set())
+        WARN("TemporalUpscale: a reactive mask of format ", reactive->pixelFormat(), ", ", reactive->width(), "x",
+             reactive->height(), ", is left out");
+      reactive = nullptr;
+    }
+    auto reactive_format = reactive ? ReactiveMaskFormat(reactive->pixelFormat()) : WMTPixelFormatInvalid;
+    std::array<uint32_t, 15> key{1,
                                  color->width(),
                                  color->height(),
                                  output->width(),
@@ -5579,10 +6093,11 @@ public:
                                  uint32_t(depth_format),
                                  uint32_t(scaler_motion_format),
                                  uint32_t(!!pDesc->AutoExposure),
-                                 uint32_t(display_motion),
+                                 uint32_t(display_motion) | uint32_t(native_motion) << 1,
                                  uint32_t(!!pDesc->MotionVectorJittered),
                                  pass_width,
-                                 pass_height};
+                                 pass_height,
+                                 uint32_t(reactive_format)};
     if (!cache->temporal || cache->key != key) {
       WMTFXTemporalScalerInfo info{};
       info.color_format = color->pixelFormat();
@@ -5593,8 +6108,9 @@ public:
       info.input_height = color->height();
       info.output_width = output->width();
       info.output_height = output->height();
-      info.input_content_min_scale = 1.0f;
-      info.input_content_max_scale = 3.0f;
+      // the scales MetalFX takes on the device, of which DLSS's optimal settings choose the render size (nvngx)
+      info.input_content_min_scale = cache->support.input_content_min_scale;
+      info.input_content_max_scale = cache->support.input_content_max_scale;
       info.auto_exposure = pDesc->AutoExposure;
       info.input_content_properties_enabled = true;
       // the scaler is returned before MetalFX has compiled its pipelines, and upscales more slowly until it has, to
@@ -5603,6 +6119,8 @@ public:
       info.requires_synchronous_initialization = false;
       // the pass that brings motion vectors to the input resolution writes them in pixels and leaves their jitter in
       info.jittered_motion_vectors = pDesc->MotionVectorJittered;
+      info.reactive_mask_format = reactive_format;
+      info.output_resolution_motion_vectors = native_motion;
       cache->temporal = new TemporalScaler(device_->GetMTLDevice(), info, device_->UsesMetal4());
       if (!cache->temporal->scaler().handle) {
         cache->temporal = nullptr;
@@ -5635,7 +6153,9 @@ public:
           "MetalFX: temporal upscaling ", info.input_width, "x", info.input_height, " to ", info.output_width, "x",
           info.output_height, device_->UsesMetal4() ? " (Metal 4)" : "",
           display_motion ? ", motion vectors brought from the output resolution" : "",
-          formatted ? str::format(", motion vectors read from format ", motion->pixelFormat()) : ""
+          native_motion ? ", motion vectors at the output resolution" : "",
+          formatted ? str::format(", motion vectors read from format ", motion->pixelFormat()) : "",
+          reactive ? ", with a reactive mask" : ""
       ));
       // MULLION_LOG_LEVEL=debug: what the game gives the scaler, for an image that comes out wrong
       if (Logger::logLevel() <= LogLevel::Debug)
@@ -5663,9 +6183,21 @@ public:
     pass->motion = motion_pass ? WMT::Texture(cache->motion) : UpscaleView(motion, motion_format);
     pass->exposure =
         UpscaleView(exposure, exposure ? ScalarFloatFormat(exposure->pixelFormat()) : WMTPixelFormatInvalid);
+    pass->reactive = UpscaleView(reactive, reactive_format);
+    // where each input's content starts: within its texture, and in the motion vectors brought to the input resolution
+    // where they are. MetalFX reads motion vectors at the output resolution over the content's part of them
+    uint32_t motion_x = pDesc->MotionVectorOffsetX, motion_y = pDesc->MotionVectorOffsetY;
+    if (display_motion) {
+      motion_x = uint64_t(motion_x) * color->width() / motion->width();
+      motion_y = uint64_t(motion_y) * color->height() / motion->height();
+    }
+    const auto *motion_read = display_motion ? color : motion;
+    uint32_t motion_width = native_motion ? uint64_t(content_width) * motion->width() / color->width() : content_width,
+             motion_height =
+                 native_motion ? uint64_t(content_height) * motion->height() / color->height() : content_height;
     pass->props = WMTFXTemporalScalerProps{
-        pDesc->InputContentWidth ? pDesc->InputContentWidth : color->width(),
-        pDesc->InputContentHeight ? pDesc->InputContentHeight : color->height(),
+        content_width,
+        content_height,
         bool(pDesc->InReset),
         bool(pDesc->DepthReversed),
         motion_pass ? 1.0f : pDesc->MotionVectorScaleX,
@@ -5673,7 +6205,23 @@ public:
         pDesc->JitterOffsetX,
         pDesc->JitterOffsetY,
         pDesc->PreExposure,
+        ContentOffset(pDesc->ColorOffsetX, content_width, color->width()),
+        ContentOffset(pDesc->ColorOffsetY, content_height, color->height()),
+        ContentOffset(pDesc->DepthOffsetX, content_width, depth->width()),
+        ContentOffset(pDesc->DepthOffsetY, content_height, depth->height()),
+        ContentOffset(motion_x, motion_width, motion_read->width()),
+        ContentOffset(motion_y, motion_height, motion_read->height()),
+        reactive ? ContentOffset(pDesc->ReactiveMaskOffsetX, content_width, reactive->width()) : 0,
+        reactive ? ContentOffset(pDesc->ReactiveMaskOffsetY, content_height, reactive->height()) : 0,
     };
+    auto &props = pass->props;
+    if (!cache->support.content_offsets &&
+        (props.color_offset_x || props.color_offset_y || props.depth_offset_x || props.depth_offset_y ||
+         props.motion_offset_x || props.motion_offset_y || props.reactive_offset_x || props.reactive_offset_y)) {
+      static std::atomic_flag warned;
+      if (!warned.test_and_set())
+        WARN("MetalFX: this macOS reads each input's content from its texture's corner, not where it starts");
+    }
     return S_OK;
   }
 
@@ -5698,7 +6246,7 @@ public:
     if (!cache)
       *ppCache = cache = new UpscalerCache;
     auto depth_format = ScalarFloatFormat(depth->pixelFormat());
-    std::array<uint32_t, 14> key{2,
+    std::array<uint32_t, 15> key{2,
                                  color->width(),
                                  color->height(),
                                  output->width(),
@@ -5773,6 +6321,109 @@ public:
     return S_OK;
   }
 
+  HRESULT
+  FrameInterpolate(const MTL_FRAME_INTERPOLATE_D3D12_DESC *pDesc, IMTLD3D12Upscaler **ppCache) {
+    if (!pDesc || !ppCache)
+      return E_INVALIDARG;
+    auto color = UpscaleTexture(pDesc->Color), output = UpscaleTexture(pDesc->Output),
+         depth = UpscaleTexture(pDesc->Depth), motion = UpscaleTexture(pDesc->MotionVector),
+         ui = UpscaleTexture(pDesc->UI);
+    if (!color || !output || !depth || !motion)
+      return E_INVALIDARG;
+    auto motion_format = MotionVectorFormat(motion->pixelFormat());
+    if (motion_format == WMTPixelFormatInvalid) {
+      ERR("FrameInterpolate: motion vectors of format ", motion->pixelFormat(), " are not supported");
+      return E_INVALIDARG;
+    }
+    auto depth_format = ScalarFloatFormat(depth->pixelFormat());
+    auto cache = static_cast<UpscalerCache *>(*ppCache);
+    if (!cache)
+      *ppCache = cache = new UpscalerCache;
+    std::array<uint32_t, 15> key{3,
+                                 depth->width(),
+                                 depth->height(),
+                                 output->width(),
+                                 output->height(),
+                                 uint32_t(color->pixelFormat()),
+                                 uint32_t(output->pixelFormat()),
+                                 uint32_t(depth_format),
+                                 uint32_t(motion_format),
+                                 uint32_t(ui ? ui->pixelFormat() : WMTPixelFormatInvalid)};
+    if (!cache->interpolator || cache->key != key) {
+      WMTFXFrameInterpolatorInfo info{};
+      info.color_format = color->pixelFormat();
+      info.output_format = output->pixelFormat();
+      info.depth_format = depth_format;
+      info.motion_format = motion_format;
+      info.ui_format = ui ? ui->pixelFormat() : WMTPixelFormatInvalid;
+      info.input_width = depth->width();
+      info.input_height = depth->height();
+      info.output_width = output->width();
+      info.output_height = output->height();
+      cache->interpolator = new FrameInterpolator(device_->GetMTLDevice(), info, device_->UsesMetal4());
+      if (!cache->interpolator->interpolator().handle) {
+        cache->interpolator = nullptr;
+        ERR("FrameInterpolate: MetalFX has no frame interpolator for ", info.input_width, "x", info.input_height,
+            " to ", info.output_width, "x", info.output_height);
+        return E_FAIL;
+      }
+      cache->key = key;
+      Logger::info(str::format(
+          "MetalFX: frame interpolation at ", info.output_width, "x", info.output_height, " from ", info.input_width,
+          "x", info.input_height, " depth and motion", ui ? ", with UI" : "", device_->UsesMetal4() ? " (Metal 4)" : ""
+      ));
+      if (Logger::logLevel() <= LogLevel::Debug)
+        Logger::debug(str::format(
+            "MetalFX: color format ", color->pixelFormat(), " ", color->width(), "x", color->height(),
+            ", output format ", output->pixelFormat(), " usage ", output->usage(), ", depth format ",
+            depth->pixelFormat(), ", motion format ", motion_format, " ", motion->width(), "x", motion->height(),
+            ", UI ", ui ? str::format(ui->pixelFormat(), " composited ", pDesc->UIComposited) : "none",
+            ", motion scale ", pDesc->MotionVectorScaleX, ",", pDesc->MotionVectorScaleY, ", near ", pDesc->Near,
+            ", far ", pDesc->Far, ", fov ", pDesc->FieldOfView, ", aspect ", pDesc->AspectRatio, ", depth reversed ",
+            pDesc->DepthReversed
+        ));
+    }
+    auto pass = RecordUpscale();
+    pass->interpolator = cache->interpolator;
+    auto &args = pass->interpolate;
+    args.color = UpscaleView(color).handle;
+    args.depth = UpscaleView(depth, depth_format).handle;
+    args.motion = UpscaleView(motion, motion_format).handle;
+    args.ui = UpscaleView(ui).handle;
+    args.output = UpscaleView(output).handle;
+    args.motion_vector_scale_x = pDesc->MotionVectorScaleX;
+    args.motion_vector_scale_y = pDesc->MotionVectorScaleY;
+    args.delta_time = pDesc->DeltaTime;
+    args.near_plane = pDesc->Near;
+    args.far_plane = pDesc->Far;
+    args.field_of_view = pDesc->FieldOfView;
+    args.aspect_ratio = pDesc->AspectRatio;
+    args.jitter_offset_x = pDesc->JitterOffsetX;
+    args.jitter_offset_y = pDesc->JitterOffsetY;
+    args.reset = pDesc->InReset;
+    args.depth_reversed = pDesc->DepthReversed;
+    args.ui_composited = ui && pDesc->UIComposited;
+    memcpy(args.world_to_view, pDesc->WorldToView, sizeof(args.world_to_view));
+    memcpy(args.view_to_clip, pDesc->ViewToClip, sizeof(args.view_to_clip));
+    // the content of depth and motion where it fills part of their textures (a game with dynamic resolution renders
+    // into the top left of textures of the largest size): as far in as it fits
+    uint32_t content_width = pDesc->ContentWidth && pDesc->ContentWidth < depth->width() ? pDesc->ContentWidth : 0,
+             content_height = pDesc->ContentHeight && pDesc->ContentHeight < depth->height() ? pDesc->ContentHeight : 0;
+    args.content_width = args.content_height = 0;
+    args.depth_offset_x = args.depth_offset_y = args.motion_offset_x = args.motion_offset_y = 0;
+    if (content_width || content_height) {
+      content_width = content_width ? content_width : depth->width();
+      content_height = content_height ? content_height : depth->height();
+      args.content_width = content_width;
+      args.content_height = content_height;
+      args.depth_offset_x = ContentOffset(pDesc->DepthOffsetX, content_width, depth->width());
+      args.depth_offset_y = ContentOffset(pDesc->DepthOffsetY, content_height, depth->height());
+      args.motion_offset_x = ContentOffset(pDesc->MotionVectorOffsetX, content_width, motion->width());
+      args.motion_offset_y = ContentOffset(pDesc->MotionVectorOffsetY, content_height, motion->height());
+    }
+    return S_OK;
+  }
+
   class UpscaleExt final : public IMTLD3D12CommandListExt {
   public:
     explicit UpscaleExt(MTLD3D12GraphicsCommandListImpl *list) : list_(list) {}
@@ -5804,6 +6455,25 @@ public:
     HRESULT STDMETHODCALLTYPE
     DenoisedUpscale(const MTL_DENOISED_UPSCALE_D3D12_DESC *pDesc, IMTLD3D12Upscaler **ppCache) final {
       return list_->DenoisedUpscale(pDesc, ppCache);
+    }
+    void STDMETHODCALLTYPE
+    GetTemporalUpscaleScales(FLOAT *pMinScale, FLOAT *pMaxScale) final {
+      auto support = list_->device_->GetMTLDevice().temporalScalerSupport();
+      if (pMinScale)
+        *pMinScale = support.input_content_min_scale;
+      if (pMaxScale)
+        *pMaxScale = support.input_content_max_scale;
+    }
+    BOOL STDMETHODCALLTYPE
+    SupportsFrameInterpolation() final {
+      // MetalFX keeps the frames it interpolates from from macOS 27
+      uint64_t macos_major_version = 0;
+      WMTGetOSVersion(&macos_major_version, nullptr, nullptr);
+      return macos_major_version >= 27 && list_->device_->GetMTLDevice().supportsFXTemporalScaler();
+    }
+    HRESULT STDMETHODCALLTYPE
+    FrameInterpolate(const MTL_FRAME_INTERPOLATE_D3D12_DESC *pDesc, IMTLD3D12Upscaler **ppCache) final {
+      return list_->FrameInterpolate(pDesc, ppCache);
     }
 
   private:

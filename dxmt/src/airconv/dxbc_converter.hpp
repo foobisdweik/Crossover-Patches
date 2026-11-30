@@ -113,8 +113,8 @@ public:
   bool use_samplepos = false;
   // a compute shader whose quads (SM 6.6) are 2x2 blocks of its thread IDs, not four consecutive threads
   bool quads_2d = false;
-  // the wave size a shader requires ([WaveSize], SM 6.6), or 0
-  uint32_t wave_size = 0;
+  // the wave sizes a shader runs with ([WaveSize(min, max)], SM 6.6 and 6.8: one size where max is min), or 0
+  uint32_t wave_size = 0, wave_size_max = 0;
   std::vector<PhaseInfo> phases;
   uint32_t pull_mode_reg_mask = 0;
   // the input registers a pixel shader also reads at each vertex of the primitive (DXIL's AttributeAtVertex)
@@ -493,13 +493,13 @@ struct SignatureContext {
 
 RegisterComponentType component_type_from_pixel_format(air::MTLPixelFormat format);
 
-// the input a stage that writes rasterized positions scales them with (llvm::air::AIRBuilder::RasterScale)
-// (all SM50_RASTER_SCALE_WORDS for a stage that reads the mesh group origin)
+// the input a stage that writes rasterized positions scales them with (llvm::air::AIRBuilder::RasterScale), one
+// buffer whatever words of it the stage reads: a buffer argument's array size is the buffer slots it takes
 inline uint32_t
-DefineRasterScale(air::FunctionSignatureBuilder &signature, uint32_t words = 1) {
+DefineRasterScale(air::FunctionSignatureBuilder &signature) {
   return signature.DefineInput(air::ArgumentBindingBuffer{
       .location_index = SM50_BINDING_INDEX_RASTER_SCALE,
-      .array_size = words,
+      .array_size = 1,
       .memory_access = air::MemoryAccess::read,
       .address_space = air::AddressSpace::constant,
       .type = air::msl_float,
@@ -656,6 +656,7 @@ public:
   uint32_t ps_flat_input_mask = 0, ps_noperspective_input_mask = 0;
   // a pixel shader that runs per pixel or sample at any shading rate (MTL_PIXEL_SHADER_REFLECTION's FineShading)
   bool ps_fine_shading = false;
+  bool ps_primitive_id = false;
   // a pixel shader that outputs depth (MTL_PIXEL_SHADER_REFLECTION's DepthOutput)
   bool ps_depth_output = false;
   std::string dxil; // bitcode of a DXIL shader, empty for DXBC
@@ -757,6 +758,9 @@ llvm::Error convert_dxil_mesh_stage(
   SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
 );
 
+// whether a DXIL part's headers fit it (SM50Initialize checks a part before anything reads it)
+bool dxil_program_valid(const void *part, size_t size);
+// `part`: one dxil_program_valid takes
 llvm::Error read_dxil(
   const void *part, SM50ShaderInternal *shader, microsoft::CSignatureParser &inputParser,
   microsoft::CSignatureParser5 &outputParser, microsoft::CSignatureParser &patchParser
@@ -795,6 +799,13 @@ mesh_threadgroups_per_workload(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPI
 // the most vertices and primitives of a group of workloads that one mesh threadgroup takes (tessellation_group_size),
 // or 0 where each workload takes its own (air_tessellation.metal's tess_output)
 uint32_t tessellation_group_limit(
+    SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int
+);
+
+// whether a pipeline's patches whose factors all have the same points are drawn from the device's templates, whose
+// meshlets have at most these vertices and triangles (air_tessellation.metal's tess_template)
+constexpr uint32_t tessellation_template_vertices = 128, tessellation_template_primitives = 256;
+bool tessellation_templates(
     SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int
 );
 
@@ -868,7 +879,10 @@ void setup_immediate_constant_buffer(
   air::AirType &types, llvm::Module &module, llvm::IRBuilder<> &builder
 );
 
-llvm::Error convert_null_geometry_shader(const char *name, llvm::LLVMContext &context, llvm::Module &module, bool direct);
+llvm::Error convert_null_geometry_shader(
+  const SM50ShaderInternal *pVertexStage, const char *name, llvm::LLVMContext &context, llvm::Module &module,
+  bool direct
+);
 llvm::Error convert_pass_through_geometry_shader(
   const SM50ShaderInternal *pVertexStage, const char *name, llvm::LLVMContext &context, llvm::Module &module,
   SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
@@ -886,6 +900,10 @@ llvm::Error convert_dxbc_geometry_shader(
 // FixedEmits): its code runs from start to return without a branch, so its emits and cuts are fixed, and it emits no
 // more vertices than it declares
 std::optional<std::array<uint32_t, 4>> fixed_stream_primitives(const SM50ShaderInternal *pShaderInternal);
+// the geometry shader invocations a mesh threadgroup runs where it rasterizes what the shader emits as it is
+// (MTL_GEOMETRY_SHADER_REFLECTION's MeshInvocations), and a pipeline's, of its arguments (SM50GeometryMeshInvocations)
+uint32_t geometry_mesh_invocations(const SM50ShaderInternal *pShaderInternal);
+uint32_t geometry_mesh_invocations(const SM50ShaderInternal *pShaderInternal, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs);
 
 llvm::Error convert_dxbc_vertex_for_geometry_shader(
   const SM50ShaderInternal *pShaderInternal, const char *name,

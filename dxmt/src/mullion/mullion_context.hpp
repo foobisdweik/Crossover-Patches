@@ -267,6 +267,8 @@ struct RenderEncoderData : EncoderData {
   uint32_t so_geometry_instances = 1;
   // the bound geometry pipeline's mesh threadgroups per object threadgroup and primitive (MeshInstances)
   uint32_t geometry_mesh_instances = 0;
+  // and the geometry shader invocations each of them runs (MeshInvocations)
+  uint32_t geometry_mesh_invocations = 1;
   WMT::Buffer so_targets = {};
   // the scratch area the encoder's indirect draws with stream output share: its buffer, GPU address and size
   WMT::Buffer so_scratch = {};
@@ -295,6 +297,7 @@ struct ClearEncoderData : EncoderData {
     std::pair<float, uint8_t> depth_stencil;
   };
   TextureViewRef attachment;
+  WMTPixelFormat format = WMTPixelFormatInvalid;
   unsigned clear_dsv;
   unsigned array_length;
   unsigned depth_plane = 0;
@@ -636,6 +639,11 @@ public:
   );
   // the targets' offset in the encoder's `so_targets`, and their GPU address
   std::pair<uint64_t, uint64_t> encodeStreamOutputTargets(uint32_t warps, uint32_t instances, uint32_t invocations);
+  // the tessellation templates (SM50_BINDING_INDEX_TESSELLATION_TEMPLATES) a tessellated draw's object and mesh
+  // stages read, made with the first and bound once a render pass
+  void encodeTessellationTemplates();
+  WMT::Reference<WMT::Buffer> tessellation_templates_;
+  uint64_t tessellation_templates_encoder_ = ~0ull;
 
   // per stream, the primitives stream output has written and those it would have with room (D3D11_QUERY_DATA_SO_STATISTICS),
   // counted on by every draw; a query is the difference between two copies of it
@@ -923,6 +931,8 @@ public:
   void bumpVisibilityResultOffset();
   void beginVisibilityResultQuery(Rc<VisibilityResultQuery> &&query);
   void endVisibilityResultQuery(Rc<VisibilityResultQuery> &&query);
+  // the next draw counts in a segment of its own, not in the one the draws before it counted in
+  void splitVisibilityResult();
   bool pipelineStatisticsActive() const { return !pipeline_queries_.empty(); }
   void countPipelineStatistics(PipelineStatisticsDraw draw);
   void countComputePipelineStatistics(WMTSize groups, WMT::Buffer arguments = {}, uint64_t arguments_offset = 0);

@@ -347,6 +347,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     // SC6 fork: sc6vrr.ini [optimizations]'s EagerWarmUp decides in place of the option
     bool eager = EagerWanted();
     Sc6WatchLog(Sc6Toggle::EagerWarmUp, eager ? "on" : "off");
+    if (archive_)
+      archive_->OnEagerWarmUpPlanned(eager);
     if (!archive_ || !eager)
       return;
     RunEagerWarmUp();
@@ -369,6 +371,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
       WARN("PipelineArchive: created ", created, " of ", shaders.size(), " stored shaders for warm-up in ", ms.count(),
            " ms");
+      // SC6 fork: a stopped warm-up leaves the archive as loaded (PipelineArchive::PlanWrite)
+      if (!eager_stop_.load(std::memory_order_relaxed))
+        archive_->OnStoredShadersCreated();
       archive_->LogStats("after creating the stored shaders");
       // SC6 fork: WatchEagerWarmUp and WatchWideWarmUpThreads follow the queued compiles until they are done
       if (!Sc6Watch(Sc6Toggle::EagerWarmUp) && !Sc6Watch(Sc6Toggle::WideWarmUpThreads))

@@ -45,6 +45,8 @@ struct MullionPresentMetadata {
   float max_content_luminance;
   float max_display_luminance;
   MullionPresentation presentation;
+  // dxgi.presentSharpness, from 0 (none) to 1: contrast-adaptive sharpening in the present pass, after MetalFX
+  float sharpness = 0;
 };
 
 // SC6 fork: what the presenter last applied to the screen layer and what
