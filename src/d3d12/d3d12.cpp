@@ -57,6 +57,10 @@ D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REF
           mullion::router::Request{mullion::router::Api::D3D12, false, false, uint32_t(MinimumFeatureLevel)}))
     return E_NOINTERFACE;
 
+  if (!mullion::router::offered(
+          mullion::router::Request{mullion::router::Api::D3D12, false, false, uint32_t(MinimumFeatureLevel)}))
+    return E_NOINTERFACE;
+
   Com<IDXGIAdapter> dxgi_adapter = nullptr;
   Com<IDXGIFactory4> dxgi_factory = nullptr;
   Com<IMTLDXGIAdapter> dxgi_adapter_mtl = nullptr;
