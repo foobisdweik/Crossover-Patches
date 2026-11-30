@@ -480,10 +480,10 @@ CompileFunction(
     }
     case SM50_SHADER_PSO_PIXEL_SHADER: {
       auto &[next, type, mask, dual, depth, unorm, formats, statistics, coverage, centered, single, paired, clips,
-             culls, cull_depth, blend, bounds, late, conservative, coarse, rate, quads, hull] =
+             culls, cull_depth, blend, bounds, late, conservative, coarse, rate, quads, hull, packed] =
           *(SM50_SHADER_PSO_PIXEL_SHADER_DATA *)arg;
       hash(mask, dual, depth, unorm, formats, statistics, coverage, centered, single, paired, clips, culls, cull_depth,
-           blend, bounds, late, conservative, coarse, rate, quads, hull);
+           blend, bounds, late, conservative, coarse, rate, quads, hull, packed);
       break;
     }
     case SM50_SHADER_IA_INPUT_LAYOUT: {
