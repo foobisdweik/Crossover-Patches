@@ -467,7 +467,35 @@ struct MullionPresentMetadata {
   float4 turn;
   float2 shift;
   float4 background;
+  // dxgi.presentSharpness, 0 for none
+  float sharpness;
 };
+
+// contrast-adaptive sharpening on the cross around the pixel, the formula of AMD FidelityFX CAS (MIT license),
+// without its scaling. A pixel at an edge of high contrast is sharpened less, so it does not ring. HDR values above
+// 1 turn the limiter off, so the picture is unchanged there
+float3 present_tap(texture2d<float, access::sample> source, float2 uv, float2 texel, uint2 at, int2 d, bool matched) {
+  if (matched) {
+    int2 p = clamp(int2(at) + d, int2(0), int2(source.get_width(), source.get_height()) - 1);
+    return source.read(uint2(p)).rgb;
+  }
+  return source.sample(s, uv + float2(d) * texel).rgb;
+}
+
+float3 present_sharpen(
+    texture2d<float, access::sample> source, float2 uv, uint2 at, float3 c, float sharpness, bool matched
+) {
+  float2 texel = 1.0 / float2(source.get_width(), source.get_height());
+  float3 n = present_tap(source, uv, texel, at, int2(0, -1), matched);
+  float3 so = present_tap(source, uv, texel, at, int2(0, 1), matched);
+  float3 e = present_tap(source, uv, texel, at, int2(1, 0), matched);
+  float3 w = present_tap(source, uv, texel, at, int2(-1, 0), matched);
+  float3 lo = min(c, min(min(n, so), min(e, w)));
+  float3 hi = max(c, max(max(n, so), max(e, w)));
+  float3 amp = sqrt(saturate(min(lo, 1.0 - hi) / max(hi, 1e-5)));
+  float3 weight = amp * (-1.0 / mix(8.0, 5.0, saturate(sharpness)));
+  return max((c + (n + so + e + w) * weight) / (1.0 + 4.0 * weight), 0.0);
+}
 
 float3 to_srgb(float3 linear) {
   return select(1.055 * pow(linear, 1.0 / 2.4) - 0.055, linear * 12.92, linear < 0.0031308); 
@@ -499,6 +527,10 @@ float3 to_srgb(float3 linear) {
   // Microsoft Learn, XR_BIAS to Float Conversion Rules: RGB codes decode as (code - 0x180) / 510.f
   if (present_backbuffer_is_xr_bias)
     output.rgb = (output.rgb * 0x3ff - 0x180) / 510.f;
+  if (!present_backbuffer_is_ms && meta.sharpness > 0 && !present_hdr_pq && !present_with_hdr_metadata)
+    output.rgb = present_sharpen(
+        source, uv, uint2(input.position.xy), output.rgb, meta.sharpness, present_backbuffer_size_matched
+    );
   if (any(at >= 1))
     output = meta.background;
   float3 output_rgb = output.xyz;
