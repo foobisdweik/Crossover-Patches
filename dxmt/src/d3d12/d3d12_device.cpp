@@ -337,6 +337,7 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   mullion::shared_mutex va_lock_;
   std::map<uint64_t, BufferAllocation *> interval_map_;
   std::map<uint64_t, std::vector<uint64_t>> sparse_buffer_mappings_;
+  WMT::Reference<WMT::Buffer> cached_sparse_mappings_;
   // whether a tile of a reserved buffer has ever been mapped, by UpdateTileMappings on any queue: never false again
   std::atomic<bool> sparse_tiles_mapped_ = false;
   // what a null acceleration structure is to a ray query: a top-level structure of nothing
@@ -1124,7 +1125,10 @@ public:
       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS3))
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS3 *>(pFeatureData);
-      out->CastingFullyTypedFormatSupported = TRUE;
+      // a fully typed format's casts would cost every texture of the format its lossless compression where a view of
+      // another layout needs Metal's format view (PopulateWMTTextureInfo): there its typeless family casts as D3D12
+      // has always let it. Apple10's GPUs cast without the usage
+      out->CastingFullyTypedFormatSupported = GetMTLDevice().supportsFamily(WMTGPUFamilyApple10);
       // Metal 4's shading language reads barycentrics and inputs at each vertex (SM50_SHADER_METAL_400), which
       // GetAttributeAtVertex needs: winemetal draws a triangle to see that the inputs it reads are the vertices'
       // (macOS 27.2 on an Apple M4 reads others, tests/native/vertex_value)
@@ -2016,24 +2020,25 @@ public:
         auto Height = align(Extent.bottom, BlockWidth) / SubsampleHeight[Plane];
         auto RowCount = Height / BlockWidth;
         auto Depth = Extent.back;
-        auto RowSize = (Width / BlockWidth) * PlaneBytesPerTexel[Plane];
-        auto RowPitch = align(RowSize, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT * PlaneCount);
+        uint64_t RowSize = uint64_t(Width / BlockWidth) * PlaneBytesPerTexel[Plane];
+        auto RowPitch = align<uint64_t>(RowSize, uint64_t(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) * PlaneCount);
         if (pLayouts) {
           pLayouts[i].Offset = BaseOffset + Offset;
           pLayouts[i].Footprint.Format = PlaneFormats[Plane];
           pLayouts[i].Footprint.Width = Width;
           pLayouts[i].Footprint.Height = Height;
           pLayouts[i].Footprint.Depth = Depth;
-          pLayouts[i].Footprint.RowPitch = RowPitch;
+          pLayouts[i].Footprint.RowPitch = UINT(RowPitch);
         }
         if (pNumRows)
           pNumRows[i] = RowCount;
         if (pRowSizeInBytes)
           pRowSizeInBytes[i] = RowSize;
 
-        auto SubresourceSize = RowPitch * (RowCount - 1) + RowSize;
+        uint64_t SubresourceSize = RowPitch * (RowCount - 1) + RowSize;
         SubresourceSize =
-            align(SubresourceSize, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT * PlaneCount) * (Depth - 1) + SubresourceSize;
+            align<uint64_t>(SubresourceSize, uint64_t(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) * PlaneCount) * (Depth - 1) +
+            SubresourceSize;
 
         TotalBytes = Offset + SubresourceSize;
         Offset = align(TotalBytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
@@ -2152,10 +2157,14 @@ public:
     return OpenHeap(this, pAddress, nullptr, riid, ppHeap);
   }
 
-  // ID3D12Device13: the address's allocation, whose size the heap takes as OpenExistingHeapFromAddress does
+  // ID3D12Device13: the address's allocation, with an explicit size
   HRESULT STDMETHODCALLTYPE
   OpenExistingHeapFromAddress1(const void *pAddress, SIZE_T size, REFIID riid, void **ppHeap) final {
-    return OpenExistingHeapFromAddress(pAddress, riid, ppHeap);
+    if (!size) {
+      InitReturnPtr(ppHeap);
+      return FAIL(E_INVALIDARG);
+    }
+    return OpenHeap(this, pAddress, nullptr, riid, ppHeap, size);
   }
 
   // ID3D12Device14: the root signature a DXIL library's subobject of that name defines
@@ -2590,6 +2599,9 @@ public:
     __ret->SizeInBytes = 0;
     __ret->Alignment = 1;
 
+    if (ResourceDestCount && !pDescs)
+      goto invalid;
+
     for (unsigned i = 0; i < ResourceDestCount; i++) {
       const D3D12_RESOURCE_DESC *desc = &pDescs[i];
       has_msaa_resource |= desc->SampleDesc.Count > 1;
@@ -2759,10 +2771,12 @@ public:
     {
       std::unique_lock<mullion::shared_mutex> lock(va_lock_);
       interval_map_.emplace(allocation->gpuAddress(), allocation);
-      if (allocation->sparse_tile_bytes)
+      if (allocation->sparse_tile_bytes) {
         sparse_buffer_mappings_.emplace(
             allocation->gpuAddress(), std::vector<uint64_t>(allocation->sparse_tile_count)
         );
+        cached_sparse_mappings_ = nullptr;
+      }
     }
     if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
       return S_OK;
@@ -2795,7 +2809,8 @@ public:
       acceleration_structures_.erase(first, last);
     }
     interval_map_.erase(allocation->gpuAddress());
-    sparse_buffer_mappings_.erase(allocation->gpuAddress());
+    if (sparse_buffer_mappings_.erase(allocation->gpuAddress()))
+      cached_sparse_mappings_ = nullptr;
   }
 
   BufferAllocation *
@@ -2829,6 +2844,7 @@ public:
       if (range.mode == WMTSparseMappingModeMap && range.tile_count)
         sparse_tiles_mapped_.store(true, std::memory_order_release);
     }
+    cached_sparse_mappings_ = nullptr;
   }
 
   bool
@@ -2845,6 +2861,7 @@ public:
     auto &to = sparse_buffer_mappings_.at(dst->gpuAddress());
     for (auto &range : ranges)
       memmove(&to[range.destination_tile], &from[range.first_tile], range.tile_count * sizeof(from[0]));
+    cached_sparse_mappings_ = nullptr;
   }
 
   bool
@@ -2867,6 +2884,37 @@ public:
       words.insert(words.end(), tiles.begin(), tiles.end());
     }
     return words;
+  }
+
+  WMT::Reference<WMT::Buffer>
+  SparseBufferMappingsBuffer() override {
+    {
+      std::shared_lock<mullion::shared_mutex> lock(va_lock_);
+      if (sparse_buffer_mappings_.empty())
+        return {};
+      if (cached_sparse_mappings_)
+        return cached_sparse_mappings_;
+    }
+    std::unique_lock<mullion::shared_mutex> lock(va_lock_);
+    if (sparse_buffer_mappings_.empty())
+      return {};
+    if (cached_sparse_mappings_)
+      return cached_sparse_mappings_;
+    std::vector<uint64_t> words{sparse_buffer_mappings_.size()};
+    for (auto &[address, tiles] : sparse_buffer_mappings_) {
+      SM50_SPARSE_BUFFER_MAPPING header{address, tiles.size(), interval_map_.at(address)->sparse_tile_bytes};
+      auto first = words.size();
+      words.resize(first + sizeof(header) / sizeof(words[0]));
+      memcpy(&words[first], &header, sizeof(header));
+      words.insert(words.end(), tiles.begin(), tiles.end());
+    }
+    WMTBufferInfo info{words.size() * sizeof(words[0]), WMTResourceStorageModeShared};
+    auto buf = GetMTLDevice().newBuffer(info);
+    if (!buf)
+      return {};
+    buf.updateContents(0, words.data(), info.length);
+    cached_sparse_mappings_ = buf;
+    return buf;
   }
 
   std::shared_ptr<AccelerationStructure>
@@ -3010,7 +3058,7 @@ PipelineStateStream::Parse(const D3D12_PIPELINE_STATE_STREAM_DESC *pDesc) {
     desc_graphics.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
   }
 
-  uint32_t defined_type = 0;
+  uint64_t defined_type = 0;
 
   while (stream_start < stream_end) {
     if (stream_start + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) > stream_end) {
@@ -3020,11 +3068,12 @@ PipelineStateStream::Parse(const D3D12_PIPELINE_STATE_STREAM_DESC *pDesc) {
     auto type = *reinterpret_cast<const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE *>(stream_start);
 
     if ((uint32_t(type) >= D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MAX_VALID &&
-         type != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2) || (defined_type & (1 << type))) {
+         type != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2) ||
+        uint32_t(type) >= 64 || (defined_type & (uint64_t(1) << uint32_t(type)))) {
       ERR("CreatePipelineState: unknown or duplicated subobject type ", type);
       return E_INVALIDARG;
     }
-    defined_type |= (1 << type);
+    defined_type |= (uint64_t(1) << uint32_t(type));
 
 #define GET_STREAM_DATA(data_type)                                                                                     \
   using subobject_t = struct {                                                                                         \
@@ -3204,6 +3253,15 @@ PipelineStateStream::Parse(const D3D12_PIPELINE_STATE_STREAM_DESC *pDesc) {
     }
   }
 
+  constexpr uint64_t depth_stencil_mask =
+      (uint64_t(1) << uint32_t(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL)) |
+      (uint64_t(1) << uint32_t(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1)) |
+      (uint64_t(1) << uint32_t(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2));
+  if (std::popcount(defined_type & depth_stencil_mask) > 1) {
+    ERR("CreatePipelineState: conflicting depth-stencil subobject types");
+    return E_INVALIDARG;
+  }
+
   // a stream may list every shader, the unused ones empty (as D3DX12's stream helper does): the shaders present
   // choose the pipeline
   if (desc_cs.CS.pShaderBytecode && desc_graphics.VS.pShaderBytecode) {
@@ -3243,6 +3301,7 @@ AccelerationStructure::~AccelerationStructure() {
 
 HRESULT
 CreateD3D12Device(IMTLDXGIAdapter *adapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, const IID &riid, void **ppDevice) {
+  InitReturnPtr(ppDevice);
   DXGI_ADAPTER_DESC desc;
   HRESULT hr = adapter->GetDesc(&desc);
   if (FAILED(hr))

@@ -16,6 +16,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include "../mullion/mullion_router.hpp"
 #include "d3d12.h"
 #include "com/com_object.hpp"
 #include "com/com_pointer.hpp"
@@ -50,6 +51,15 @@ Logger Logger::s_instance("d3d12.log");
 
 extern "C" HRESULT WINAPI
 D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void **ppDevice) {
+  InitReturnPtr(ppDevice);
+
+  if (!mullion::router::offered(
+          mullion::router::Request{mullion::router::Api::D3D12, false, false, uint32_t(MinimumFeatureLevel)}))
+    return E_NOINTERFACE;
+
+  if (!mullion::router::offered(
+          mullion::router::Request{mullion::router::Api::D3D12, false, false, uint32_t(MinimumFeatureLevel)}))
+    return E_NOINTERFACE;
 
   Com<IDXGIAdapter> dxgi_adapter = nullptr;
   Com<IDXGIFactory4> dxgi_factory = nullptr;
@@ -97,7 +107,7 @@ D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REF
 static const GUID CLSID_D3D12SDKConfiguration = {
     0x7cda6aca, 0xa03e, 0x49c8, {0x94, 0x58, 0x03, 0x34, 0xd2, 0x0e, 0x07, 0xce}};
 
-// Mullion's d3d12.dll always loads its own d3d12core.dll, so there is no other runtime to select: any SDK
+// Mullion's d3d12.dll always loads its own core, mullion_d3d12core.dll, so there is no other runtime to select: any SDK
 // version and path the application asks for is accepted, and its devices come from Mullion as before.
 class SDKConfiguration final : public ComObject<ID3D12SDKConfiguration> {
 public:
@@ -236,8 +246,11 @@ ShaderProgramType(const void *container, size_t size) {
 extern "C" HRESULT WINAPI
 D3D12EnableExperimentalFeatures(UINT NumFeatures, const IID *pIIDs, void *pConfigurationStructs, UINT *pConfigurationStructSizes) {
   static const GUID shader_models = {0x76f5573e, 0xf13a, 0x40f5, {0xb2, 0x97, 0x81, 0xce, 0x9e, 0x18, 0x93, 0x3f}};
-  if (NumFeatures && !pIIDs)
-    return FAIL(E_INVALIDARG);
+  if (!pIIDs) {
+    if (NumFeatures)
+      return FAIL(E_INVALIDARG);
+    return S_OK;
+  }
   if (!std::all_of(pIIDs, pIIDs + NumFeatures, [](REFIID iid) { return iid == shader_models; }))
     return E_NOINTERFACE;
   if (NumFeatures)

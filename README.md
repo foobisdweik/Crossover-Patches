@@ -80,6 +80,8 @@ git fetch mullion
 git merge -X subtree=dxmt mullion/main
 ```
 
+On 2026-11-30, `dxmt/` also took 12 upstream PRs that were still open, 10 of them drafts. Read `notes/mullion-unmerged-prs.md` before the next upstream merge.
+
 Upstream DXMT's `AGENTS.md` does not accept AI-generated contributions, so changes from this repository do not go upstream.
 
 Mirror backups of the old repositories from before the merge are in `data/app-support/backups/git-20261114/`.

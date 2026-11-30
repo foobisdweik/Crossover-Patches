@@ -20,6 +20,7 @@
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
 #include "../airconv_thunks.h"
+#include "mullion_placement.h"
 
 typedef int NTSTATUS;
 #define STATUS_SUCCESS 0
@@ -535,6 +536,8 @@ CREATES(_MTLDevice_newComputePipelineState)(void *obj) {
   NSError *err = NULL;
   descriptor.computeFunction = (id<MTLFunction>)info->compute_function;
   descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = info->tgsize_is_multiple_of_sgwidth;
+  if (info->max_total_threads_per_threadgroup)
+    descriptor.maxTotalThreadsPerThreadgroup = info->max_total_threads_per_threadgroup;
   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
   for (unsigned i = 0; i < 31; i++) {
     if (info->immutable_buffers & (1 << i))
@@ -1261,6 +1264,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
   id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
   // a pipeline that could not be built is set as none: the draws after it are left out until another is set
   bool pipeline = true;
+  bool has_rs = false;
+  struct wmtcmd_render_setrasterizerstate last_rs = {0};
   while (next) {
     enum WMTRenderCommandType type = next->type;
     if (!pipeline && ((type >= WMTRenderCommandDraw && type <= WMTRenderCommandDrawMeshThreadgroupsIndirect) ||
@@ -1347,11 +1352,19 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandSetRasterizerState: {
       struct wmtcmd_render_setrasterizerstate *body = (struct wmtcmd_render_setrasterizerstate *)next;
-      [encoder setTriangleFillMode:(MTLTriangleFillMode)body->fill_mode];
-      [encoder setCullMode:(MTLCullMode)body->cull_mode];
-      [encoder setDepthClipMode:(MTLDepthClipMode)body->depth_clip_mode];
-      [encoder setDepthBias:body->depth_bias slopeScale:body->scole_scale clamp:body->depth_bias_clamp];
-      [encoder setFrontFacingWinding:(MTLWinding)body->winding];
+      if (!has_rs || body->fill_mode != last_rs.fill_mode)
+        [encoder setTriangleFillMode:(MTLTriangleFillMode)body->fill_mode];
+      if (!has_rs || body->cull_mode != last_rs.cull_mode)
+        [encoder setCullMode:(MTLCullMode)body->cull_mode];
+      if (!has_rs || body->depth_clip_mode != last_rs.depth_clip_mode)
+        [encoder setDepthClipMode:(MTLDepthClipMode)body->depth_clip_mode];
+      if (!has_rs || body->depth_bias != last_rs.depth_bias || body->scole_scale != last_rs.scole_scale ||
+          body->depth_bias_clamp != last_rs.depth_bias_clamp)
+        [encoder setDepthBias:body->depth_bias slopeScale:body->scole_scale clamp:body->depth_bias_clamp];
+      if (!has_rs || body->winding != last_rs.winding)
+        [encoder setFrontFacingWinding:(MTLWinding)body->winding];
+      last_rs = *body;
+      has_rs = true;
       break;
     }
     case WMTRenderCommandSetViewports: {
@@ -2268,6 +2281,7 @@ CREATES(_MTLDevice_newSpatialScaler4)(void *obj) {
 static NTSTATUS _MTL4CommandBuffer_encodeSpatialScale(void *obj);
 static NTSTATUS _MTL4CommandBuffer_encodeTemporalScale(void *obj);
 static NTSTATUS _MTLCommandBuffer_encodeDenoisedScale(void *obj);
+static NTSTATUS _MTLCommandBuffer_encodeFrameInterpolation(void *obj);
 
 static id<MTL4Compiler>
 API_AVAILABLE(macos(26.0)) metalfx_compiler(id<MTLDevice> device) {
@@ -2348,6 +2362,50 @@ CREATES(_MTLDevice_newDenoisedScaler)(void *obj) {
     desc.requiresSynchronousInitialization = info->requires_synchronous_initialization;
     params->ret = params->metal4 ? (obj_handle_t)[desc newTemporalDenoisedScalerWithDevice:device compiler:compiler]
                                  : (obj_handle_t)[desc newTemporalDenoisedScalerWithDevice:device];
+    [desc release];
+    [compiler release];
+  }
+  return STATUS_SUCCESS;
+}
+
+/* the interpolator keeps the last frame's color itself (requiresPrevColorTexture, macOS 27) */
+static NTSTATUS
+CREATES(_MTLDevice_newFrameInterpolator)(void *obj) {
+  struct unixcall_mtldevice_newfxframeinterpolator *params = obj;
+  params->ret = NULL_OBJECT_HANDLE;
+  if (@available(macOS 27.0, *)) {
+    id<MTLDevice> device = (id<MTLDevice>)params->device;
+    const struct WMTFXFrameInterpolatorInfo *info = params->info.ptr;
+    MTLFXFrameInterpolatorDescriptor *desc;
+    id<MTL4Compiler> compiler = nil;
+
+    if (params->metal4 ? ![MTLFXFrameInterpolatorDescriptor supportsMetal4FX:device]
+                       : ![MTLFXFrameInterpolatorDescriptor supportsDevice:device])
+      return STATUS_SUCCESS;
+    if (params->metal4 && !(compiler = metalfx_compiler(device)))
+      return STATUS_SUCCESS;
+    desc = [[MTLFXFrameInterpolatorDescriptor alloc] init];
+    desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
+    desc.outputTextureFormat = to_metal_pixel_format(info->output_format);
+    desc.depthTextureFormat = to_metal_pixel_format(info->depth_format);
+    desc.motionTextureFormat = to_metal_pixel_format(info->motion_format);
+    if (info->ui_format != WMTPixelFormatInvalid)
+      desc.uiTextureFormat = to_metal_pixel_format(info->ui_format);
+    desc.inputWidth = info->input_width;
+    desc.inputHeight = info->input_height;
+    desc.outputWidth = info->output_width;
+    desc.outputHeight = info->output_height;
+    // by name: the property came with the macOS 27 SDK, and a build with an earlier one still makes interpolators
+    // where the system has it. a descriptor without it would want the last frame's color from us, so makes none
+    SEL keeps_color = sel_registerName("setRequiresPrevColorTexture:");
+    if (![desc respondsToSelector:keeps_color]) {
+      [desc release];
+      [compiler release];
+      return STATUS_SUCCESS;
+    }
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(desc, keeps_color, NO);
+    params->ret = params->metal4 ? (obj_handle_t)[desc newFrameInterpolatorWithDevice:device compiler:compiler]
+                                 : (obj_handle_t)[desc newFrameInterpolatorWithDevice:device];
     [desc release];
     [compiler release];
   }
@@ -2590,22 +2648,20 @@ struct macdrv_functions_t {
 // puts a host's view over its window's client area, making it when it is not there yet. on the main thread
 static void
 MullionPlace(MullionMetalHost *host, struct WMTWindowPlacement placement) {
+  NSScreen *primary = NSScreen.screens.firstObject;
+  if (!primary || primary.frame.size.width <= 0 || primary.frame.size.height <= 0)
+    return;
   for (NSWindow *window in [NSApp windows]) {
     // a 32-bit program's handle is the low half of Wine's
     if (![window respondsToSelector:@selector(hwnd)] ||
         (uint32_t)(uintptr_t)((void *(*)(id, SEL))objc_msgSend)(window, @selector(hwnd)) != (uint32_t)placement.top_level)
       continue;
-    // the content view is the top-level window less what Cocoa draws around it. what Wine draws there itself
-    // is a border as wide below as beside the client area, and the rest (caption, menu) above
     NSView *content = window.contentView;
-    CGFloat scale = placement.screen_width / NSScreen.screens.firstObject.frame.size.width;
-    CGFloat border = (content.bounds.size.width - placement.top_level_width / scale) / 2;
-    CGFloat above = content.bounds.size.height - placement.top_level_height / scale - border;
-    NSRect area = NSMakeRect(
-        border + placement.x / scale, above + placement.y / scale, placement.width / scale, placement.height / scale
+    struct WMTPlacementRect rect = WMTComputeWindowPlacementRect(
+        placement, primary.frame.size.width, primary.frame.size.height, content.bounds.size.width,
+        content.bounds.size.height, content.isFlipped
     );
-    if (!content.isFlipped)
-      area.origin.y = content.bounds.size.height - NSMaxY(area);
+    NSRect area = NSMakeRect(rect.x, rect.y, rect.width, rect.height);
     if (!host->view) {
       host->view = [[MullionMetalView alloc] initWithFrame:area];
       host->view.layer = host->layer;
@@ -5912,7 +5968,7 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   // asked about, by address: a pass binds the same few for each of its draws
   id<MTLResidencySet> residency;
   NSMutableSet *allocations;
-  id recent[64];
+  id recent[512];
   NSMutableSet *objects;
   id<MTLBuffer> bytes;
   uint64_t bytes_used;
@@ -5941,6 +5997,7 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
   // a render encoder clears the slots below those counts as it ends, so the next starts as a new table does
   id<MTL4ArgumentTable> tables[Metal4BindingStageCount];
   unsigned buffers_set[Metal4BindingStageCount], textures_set[Metal4BindingStageCount];
+  uint64_t buffers_mask[Metal4BindingStageCount];
 }
 - (void)closeCompute;
 - (void)fail:(NSError *)error;
@@ -5952,6 +6009,8 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
   id<MTL4CommandEncoder> encoder;
   bool tables_set[Metal4BindingStageCount];
   MTLGPUAddress *bases;
+  MTLGPUAddress inline_bases[Metal4BindingStageCount * 32];
+  MTLGPUAddress last_addr[Metal4BindingStageCount * 32];
   MTLSize threadgroup;
   struct WMTSampleBufferAttachmentInfo samples;
   bool render;
@@ -5965,7 +6024,8 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
   [encoder setLabel:label];
 }
 - (void)dealloc {
-  free(bases);
+  if (bases != inline_bases)
+    free(bases);
   [encoder release];
   [super dealloc];
 }
@@ -6059,11 +6119,20 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
   if (parts) {
     // the next buffer's passes start as with new tables, as a render pass leaves them (MTL4CommandEncoder_endEncoding)
     for (unsigned stage = 0; stage < Metal4BindingStageCount; stage++) {
-      for (unsigned i = 0; i < buffers_set[stage]; i++)
-        [tables[stage] setAddress:0 atIndex:i];
-      for (unsigned i = 0; i < textures_set[stage]; i++)
-        [tables[stage] setTexture:(MTLResourceID){0} atIndex:i];
-      parts->tables[stage] = tables[stage];
+      id<MTL4ArgumentTable> table = tables[stage];
+      if (table) {
+        uint64_t mask = buffers_mask[stage];
+        while (mask) {
+          unsigned i = (unsigned)__builtin_ctzll(mask);
+          mask &= mask - 1;
+          [table setAddress:0 atIndex:i];
+        }
+        for (unsigned i = 64; i < buffers_set[stage]; i++)
+          [table setAddress:0 atIndex:i];
+        for (unsigned i = 0; i < textures_set[stage]; i++)
+          [table setTexture:(MTLResourceID){0} atIndex:i];
+      }
+      parts->tables[stage] = table;
       tables[stage] = nil;
     }
     // a set gives its allocations up at its next commit
@@ -6106,8 +6175,8 @@ static void
 API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAllocation> resource) {
   if (!resource)
     return;
-  // an object's address is a multiple of 16
-  id *recent = &state->recent[((uintptr_t)resource >> 4) % (sizeof(state->recent) / sizeof(state->recent[0]))];
+  uintptr_t h = (uintptr_t)resource;
+  id *recent = &state->recent[((h >> 4) ^ (h >> 13)) & 511];
   if (*recent == resource)
     return;
   *recent = resource;
@@ -6165,16 +6234,32 @@ static void
 API_AVAILABLE(macos(26.0)) metal4_buffer(
     MullionMetal4Encoder *state, unsigned stage, obj_handle_t buffer, uint64_t offset, unsigned index
 ) {
-  MTLGPUAddress base = metal4_address(state->owner, buffer);
+  MTLGPUAddress base = buffer ? metal4_address(state->owner, buffer) : 0;
+  MTLGPUAddress addr = base ? base + offset : 0;
   state->bases[stage * state->owner->bindings.buffers + index] = base;
-  [metal4_table(state, stage) setAddress:base ? base + offset : 0 atIndex:index];
-  state->owner->buffers_set[stage] = MAX(state->owner->buffers_set[stage], index + 1);
+  if (index < 32 && state->tables_set[stage] && state->last_addr[stage * 32 + index] == addr)
+    return;
+  id<MTL4ArgumentTable> table = metal4_table(state, stage);
+  [table setAddress:addr atIndex:index];
+  if (index < 32)
+    state->last_addr[stage * 32 + index] = addr;
+  if (index < 64)
+    state->owner->buffers_mask[stage] |= 1ull << index;
+  else
+    state->owner->buffers_set[stage] = MAX(state->owner->buffers_set[stage], index + 1);
 }
 
 static void
 API_AVAILABLE(macos(26.0)) metal4_offset(MullionMetal4Encoder *state, unsigned stage, uint64_t offset, unsigned index) {
   MTLGPUAddress base = state->bases[stage * state->owner->bindings.buffers + index];
-  [metal4_table(state, stage) setAddress:base ? base + offset : 0 atIndex:index];
+  MTLGPUAddress addr = base ? base + offset : 0;
+  if (index < 32 && state->tables_set[stage] && state->last_addr[stage * 32 + index] == addr)
+    return;
+  [metal4_table(state, stage) setAddress:addr atIndex:index];
+  if (index < 32)
+    state->last_addr[stage * 32 + index] = addr;
+  if (index < 64)
+    state->owner->buffers_mask[stage] |= 1ull << index;
 }
 
 static void
@@ -6348,51 +6433,63 @@ _MTL4CommandBuffer_encoder(void *obj) {
     p->ret = (obj_handle_t)state;
     if (owner->feedback.error)
       return STATUS_SUCCESS;
-    state->bases =
-        calloc(owner->bindings.buffers * Metal4BindingStageCount, sizeof(MTLGPUAddress));
-    if (!state->bases) {
-      [owner fail:nil];
-      return STATUS_SUCCESS;
+    if (owner->bindings.buffers <= 32) {
+      state->bases = state->inline_bases;
+    } else {
+      state->bases =
+          calloc(owner->bindings.buffers * Metal4BindingStageCount, sizeof(MTLGPUAddress));
+      if (!state->bases) {
+        [owner fail:nil];
+        return STATUS_SUCCESS;
+      }
     }
     if (state->render) {
       [owner closeCompute];
       const struct WMTRenderPassInfo *info = p->render.ptr;
       MTL4RenderPassDescriptor *descriptor = [[MTL4RenderPassDescriptor alloc] init];
+      MTLRenderPassColorAttachmentDescriptorArray *colors = descriptor.colorAttachments;
       for (unsigned i = 0; i < sizeof(info->colors) / sizeof(info->colors[0]); i++) {
-        descriptor.colorAttachments[i].clearColor = MTLClearColorMake(
+        if (!info->colors[i].texture)
+          continue;
+        MTLRenderPassColorAttachmentDescriptor *att = colors[i];
+        att.clearColor = MTLClearColorMake(
             info->colors[i].clear_color.r, info->colors[i].clear_color.g, info->colors[i].clear_color.b,
             info->colors[i].clear_color.a
         );
-        descriptor.colorAttachments[i].level = info->colors[i].level;
-        descriptor.colorAttachments[i].slice = info->colors[i].slice;
-        descriptor.colorAttachments[i].depthPlane = info->colors[i].depth_plane;
-        descriptor.colorAttachments[i].texture = (id<MTLTexture>)info->colors[i].texture;
-        descriptor.colorAttachments[i].loadAction = (MTLLoadAction)info->colors[i].load_action;
-        descriptor.colorAttachments[i].storeAction = (MTLStoreAction)info->colors[i].store_action;
-        descriptor.colorAttachments[i].resolveTexture = (id<MTLTexture>)info->colors[i].resolve_texture;
-        descriptor.colorAttachments[i].resolveLevel = info->colors[i].resolve_level;
-        descriptor.colorAttachments[i].resolveSlice = info->colors[i].resolve_slice;
-        descriptor.colorAttachments[i].resolveDepthPlane = info->colors[i].resolve_depth_plane;
+        att.level = info->colors[i].level;
+        att.slice = info->colors[i].slice;
+        att.depthPlane = info->colors[i].depth_plane;
+        att.texture = (id<MTLTexture>)info->colors[i].texture;
+        att.loadAction = (MTLLoadAction)info->colors[i].load_action;
+        att.storeAction = (MTLStoreAction)info->colors[i].store_action;
+        if (info->colors[i].resolve_texture) {
+          att.resolveTexture = (id<MTLTexture>)info->colors[i].resolve_texture;
+          att.resolveLevel = info->colors[i].resolve_level;
+          att.resolveSlice = info->colors[i].resolve_slice;
+          att.resolveDepthPlane = info->colors[i].resolve_depth_plane;
+        }
       }
 
       if (info->depth.texture) {
-        descriptor.depthAttachment.clearDepth = info->depth.clear_depth;
-        descriptor.depthAttachment.depthPlane = info->depth.depth_plane;
-        descriptor.depthAttachment.level = info->depth.level;
-        descriptor.depthAttachment.slice = info->depth.slice;
-        descriptor.depthAttachment.texture = (id<MTLTexture>)info->depth.texture;
-        descriptor.depthAttachment.loadAction = (MTLLoadAction)info->depth.load_action;
-        descriptor.depthAttachment.storeAction = (MTLStoreAction)info->depth.store_action;
+        MTLRenderPassDepthAttachmentDescriptor *att = descriptor.depthAttachment;
+        att.clearDepth = info->depth.clear_depth;
+        att.depthPlane = info->depth.depth_plane;
+        att.level = info->depth.level;
+        att.slice = info->depth.slice;
+        att.texture = (id<MTLTexture>)info->depth.texture;
+        att.loadAction = (MTLLoadAction)info->depth.load_action;
+        att.storeAction = (MTLStoreAction)info->depth.store_action;
       }
 
       if (info->stencil.texture) {
-        descriptor.stencilAttachment.clearStencil = info->stencil.clear_stencil;
-        descriptor.stencilAttachment.depthPlane = info->stencil.depth_plane;
-        descriptor.stencilAttachment.level = info->stencil.level;
-        descriptor.stencilAttachment.slice = info->stencil.slice;
-        descriptor.stencilAttachment.texture = (id<MTLTexture>)info->stencil.texture;
-        descriptor.stencilAttachment.loadAction = (MTLLoadAction)info->stencil.load_action;
-        descriptor.stencilAttachment.storeAction = (MTLStoreAction)info->stencil.store_action;
+        MTLRenderPassStencilAttachmentDescriptor *att = descriptor.stencilAttachment;
+        att.clearStencil = info->stencil.clear_stencil;
+        att.depthPlane = info->stencil.depth_plane;
+        att.level = info->stencil.level;
+        att.slice = info->stencil.slice;
+        att.texture = (id<MTLTexture>)info->stencil.texture;
+        att.loadAction = (MTLLoadAction)info->stencil.load_action;
+        att.storeAction = (MTLStoreAction)info->stencil.store_action;
       }
 
       descriptor.defaultRasterSampleCount = info->default_raster_sample_count;
@@ -6492,10 +6589,20 @@ _MTL4CommandEncoder_endEncoding(void *obj) {
     if (state->render) {
       MullionMetal4Buffer *owner = state->owner;
       for (unsigned stage = 0; stage < Metal4ComputeBinding; stage++) {
-        for (unsigned i = 0; i < owner->buffers_set[stage]; i++)
-          [owner->tables[stage] setAddress:0 atIndex:i];
-        for (unsigned i = 0; i < owner->textures_set[stage]; i++)
-          [owner->tables[stage] setTexture:(MTLResourceID){0} atIndex:i];
+        id<MTL4ArgumentTable> table = owner->tables[stage];
+        if (table) {
+          uint64_t mask = owner->buffers_mask[stage];
+          while (mask) {
+            unsigned i = (unsigned)__builtin_ctzll(mask);
+            mask &= mask - 1;
+            [table setAddress:0 atIndex:i];
+          }
+          for (unsigned i = 64; i < owner->buffers_set[stage]; i++)
+            [table setAddress:0 atIndex:i];
+          for (unsigned i = 0; i < owner->textures_set[stage]; i++)
+            [table setTexture:(MTLResourceID){0} atIndex:i];
+        }
+        owner->buffers_mask[stage] = 0;
         owner->buffers_set[stage] = owner->textures_set[stage] = 0;
       }
       [state->encoder endEncoding];
@@ -6777,6 +6884,86 @@ _MTLCommandBuffer_encodeDenoisedScale(void *obj) {
   return STATUS_SUCCESS;
 }
 
+/* the camera the frame was rendered with, from which MetalFX derives camera motion (macOS 27; by name, as the
+ * properties came with the macOS 27 SDK). the args' matrices are row-major of row vectors, so as simd's column-major
+ * matrices they are the same ones of column vectors */
+static void
+frame_interpolator_camera(id interpolator, const struct WMTFXFrameInterpolateArgs *args) {
+  SEL world_to_view = sel_registerName("setWorldToViewMatrix:"), view_to_clip = sel_registerName("setViewToClipMatrix:");
+  simd_float4x4 matrix;
+  if (![interpolator respondsToSelector:world_to_view] || ![interpolator respondsToSelector:view_to_clip])
+    return;
+  memcpy(&matrix, args->world_to_view, sizeof(matrix));
+  ((void (*)(id, SEL, simd_float4x4))objc_msgSend)(interpolator, world_to_view, matrix);
+  memcpy(&matrix, args->view_to_clip, sizeof(matrix));
+  ((void (*)(id, SEL, simd_float4x4))objc_msgSend)(interpolator, view_to_clip, matrix);
+}
+
+/* the part of the depth and motion textures their content fills (macOS 27; by name, as the properties came with the
+ * macOS 27 SDK): contentWidth and contentHeight are in their pixels, and 0 is all of them */
+static void
+frame_interpolator_content(id interpolator, const struct WMTFXFrameInterpolateArgs *args) {
+  static const char *names[] = {"setContentWidth:",       "setContentHeight:",      "setDepthContentOffsetX:",
+                                "setDepthContentOffsetY:", "setMotionContentOffsetX:", "setMotionContentOffsetY:"};
+  const NSUInteger values[] = {args->content_width,  args->content_height,  args->depth_offset_x,
+                               args->depth_offset_y, args->motion_offset_x, args->motion_offset_y};
+  for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    SEL set = sel_registerName(names[i]);
+    if ([interpolator respondsToSelector:set])
+      ((void (*)(id, SEL, NSUInteger))objc_msgSend)(interpolator, set, values[i]);
+  }
+}
+
+/* both kinds of interpolator share their properties (MTLFXFrameInterpolatorBase) */
+#define SET_FRAME_INTERPOLATOR(interpolator, a)                                                                        \
+  do {                                                                                                                 \
+    (interpolator).colorTexture = (id<MTLTexture>)(a)->color;                                                          \
+    (interpolator).prevColorTexture = nil;                                                                             \
+    (interpolator).depthTexture = (id<MTLTexture>)(a)->depth;                                                          \
+    (interpolator).motionTexture = (id<MTLTexture>)(a)->motion;                                                        \
+    (interpolator).uiTexture = (id<MTLTexture>)(a)->ui;                                                                \
+    (interpolator).outputTexture = (id<MTLTexture>)(a)->output;                                                        \
+    (interpolator).fence = (id<MTLFence>)(a)->fence;                                                                   \
+    (interpolator).motionVectorScaleX = (a)->motion_vector_scale_x;                                                    \
+    (interpolator).motionVectorScaleY = (a)->motion_vector_scale_y;                                                    \
+    (interpolator).deltaTime = (a)->delta_time;                                                                        \
+    (interpolator).nearPlane = (a)->near_plane;                                                                        \
+    (interpolator).farPlane = (a)->far_plane;                                                                          \
+    (interpolator).fieldOfView = (a)->field_of_view;                                                                   \
+    (interpolator).aspectRatio = (a)->aspect_ratio;                                                                    \
+    (interpolator).jitterOffsetX = (a)->jitter_offset_x;                                                               \
+    (interpolator).jitterOffsetY = (a)->jitter_offset_y;                                                               \
+    (interpolator).shouldResetHistory = (a)->reset;                                                                    \
+    (interpolator).depthReversed = (a)->depth_reversed;                                                                \
+    (interpolator).uiTextureComposited = (a)->ui_composited;                                                           \
+    frame_interpolator_camera((interpolator), (a));                                                                    \
+    frame_interpolator_content((interpolator), (a));                                                                   \
+  } while (0)
+
+static NTSTATUS
+_MTLCommandBuffer_encodeFrameInterpolation(void *obj) {
+  struct unixcall_mtlcommandbuffer_frame_interpolate *params = obj;
+  if (@available(macOS 27.0, *)) {
+    const struct WMTFXFrameInterpolateArgs *args = params->args.ptr;
+    if (params->metal4) {
+      MullionMetal4Buffer *state = (MullionMetal4Buffer *)params->cmdbuf;
+      id<MTL4FXFrameInterpolator> interpolator = (id<MTL4FXFrameInterpolator>)params->interpolator;
+      const obj_handle_t textures[] = {args->color, args->depth, args->motion, args->ui, args->output};
+
+      [state closeCompute];
+      for (unsigned i = 0; i < sizeof(textures) / sizeof(textures[0]); i++)
+        metal4_resident(state, (id<MTLTexture>)textures[i]);
+      SET_FRAME_INTERPOLATOR(interpolator, args);
+      [interpolator encodeToCommandBuffer:state->buffer];
+    } else {
+      id<MTLFXFrameInterpolator> interpolator = (id<MTLFXFrameInterpolator>)params->interpolator;
+      SET_FRAME_INTERPOLATOR(interpolator, args);
+      [interpolator encodeToCommandBuffer:(id<MTLCommandBuffer>)params->cmdbuf];
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
 static void
 API_AVAILABLE(macos(26.0)) metal4_draw_geometry_parts(
     MullionMetal4Encoder *state, uint32_t warps, uint32_t instances, uint32_t threads, uint32_t max, bool mesh_only,
@@ -6829,6 +7016,11 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
   id<MTL4RenderCommandEncoder> encoder = (id<MTL4RenderCommandEncoder>)state->encoder;
   // a pipeline that could not be built is set as none: the draws after it are left out until another is set
   bool pipeline = true;
+  obj_handle_t last_ib = 0;
+  MTLGPUAddress last_ib_addr = 0;
+  NSUInteger last_ib_len = 0;
+  bool has_rs = false;
+  struct wmtcmd_render_setrasterizerstate last_rs = {0};
   while (next && !state->owner->feedback.error) {
     enum WMTRenderCommandType type = next->type;
     if (!pipeline &&
@@ -6903,11 +7095,19 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
     }
     case WMTRenderCommandSetRasterizerState: {
       struct wmtcmd_render_setrasterizerstate *body = (struct wmtcmd_render_setrasterizerstate *)next;
-      [encoder setTriangleFillMode:(MTLTriangleFillMode)body->fill_mode];
-      [encoder setCullMode:(MTLCullMode)body->cull_mode];
-      [encoder setDepthClipMode:(MTLDepthClipMode)body->depth_clip_mode];
-      [encoder setDepthBias:body->depth_bias slopeScale:body->scole_scale clamp:body->depth_bias_clamp];
-      [encoder setFrontFacingWinding:(MTLWinding)body->winding];
+      if (!has_rs || body->fill_mode != last_rs.fill_mode)
+        [encoder setTriangleFillMode:(MTLTriangleFillMode)body->fill_mode];
+      if (!has_rs || body->cull_mode != last_rs.cull_mode)
+        [encoder setCullMode:(MTLCullMode)body->cull_mode];
+      if (!has_rs || body->depth_clip_mode != last_rs.depth_clip_mode)
+        [encoder setDepthClipMode:(MTLDepthClipMode)body->depth_clip_mode];
+      if (!has_rs || body->depth_bias != last_rs.depth_bias || body->scole_scale != last_rs.scole_scale ||
+          body->depth_bias_clamp != last_rs.depth_bias_clamp)
+        [encoder setDepthBias:body->depth_bias slopeScale:body->scole_scale clamp:body->depth_bias_clamp];
+      if (!has_rs || body->winding != last_rs.winding)
+        [encoder setFrontFacingWinding:(MTLWinding)body->winding];
+      last_rs = *body;
+      has_rs = true;
       break;
     }
     case WMTRenderCommandSetViewports: {
@@ -6977,12 +7177,16 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
     }
     case WMTRenderCommandDrawIndexed: {
       struct wmtcmd_render_draw_indexed *body = (struct wmtcmd_render_draw_indexed *)next;
-      metal4_resident(state->owner, (id<MTLAllocation>)body->index_buffer);
+      if (body->index_buffer != last_ib) {
+        last_ib = body->index_buffer;
+        last_ib_addr = metal4_address(state->owner, last_ib);
+        last_ib_len = [(id<MTLBuffer>)last_ib length];
+      }
       [encoder drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
                           indexCount:body->index_count
                            indexType:(MTLIndexType)body->index_type
-                         indexBuffer:metal4_address(state->owner, body->index_buffer) + body->index_buffer_offset
-                   indexBufferLength:[(id<MTLBuffer>)body->index_buffer length] - body->index_buffer_offset
+                         indexBuffer:last_ib_addr + body->index_buffer_offset
+                   indexBufferLength:last_ib_len - body->index_buffer_offset
                        instanceCount:body->instance_count
                           baseVertex:body->base_vertex
                         baseInstance:body->base_instance];
@@ -7872,6 +8076,8 @@ const void *__wine_unix_call_funcs[] = {
     &_WMTGetMemoryState,
     &_MTLResidencySet_requestResidency,
     &_MTLDevice_temporalScalerSupport,
+    &_MTLDevice_newFrameInterpolator,
+    &_MTLCommandBuffer_encodeFrameInterpolation,
 };
 
 #ifndef MULLION_NATIVE
@@ -8097,6 +8303,8 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_WMTGetMemoryState,
     &_MTLResidencySet_requestResidency,
     &_MTLDevice_temporalScalerSupport,
+    &_MTLDevice_newFrameInterpolator,
+    &_MTLCommandBuffer_encodeFrameInterpolation,
 };
 _Static_assert(sizeof(__wine_unix_call_wow64_funcs) / sizeof(__wine_unix_call_wow64_funcs[0]) == WMTUnixCallCount,
                "32-bit bridge call count");
