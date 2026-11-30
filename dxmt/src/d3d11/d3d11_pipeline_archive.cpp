@@ -29,6 +29,8 @@ constexpr uint64_t kMaxShadersFile = 512ull << 20;
    that serialization does not compete with a burst of compiles. */
 constexpr auto kSaveIdleTime = std::chrono::seconds(5);
 constexpr auto kSaverWakeInterval = std::chrono::seconds(2);
+/* SC6 fork: the shortest time between two archive writes during play (WriteArchive takes seconds) */
+constexpr auto kMinWriteInterval = std::chrono::seconds(60);
 
 std::atomic<bool> g_archive_owned = false;
 
@@ -323,39 +325,31 @@ PipelineArchive::~PipelineArchive() {
   saver_cond_.notify_all();
   if (saver_.joinable())
     saver_.join();
-  SaveIfDirty();
+  SaveIfDirty(true);
   LogStats("at device teardown");
   archive_handle_ = NULL_OBJECT_HANDLE;
   archive_ = nullptr;
   g_archive_owned.store(false);
 }
 
+/* SC6 fork: the loaded archive only answers lookups. Nothing is added to it and it is never written (see
+   WriteArchive). */
 void
 PipelineArchive::LoadArchive() {
   uint64_t size = 0;
   WMT::Reference<WMT::Error> err;
-  if (WMTReadCacheFile(archive_path_.c_str(), nullptr, 0, &size) && size) {
-    archive_ = device_.newBinaryArchive(archive_path_.c_str(), err);
-    if (archive_) {
-      archive_loaded_ = true;
-    } else {
-      /* for example an archive written by another macOS or GPU driver version */
-      WARN(
-          "PipelineArchive: cannot load ", archive_path_, ", starting an empty archive: ",
-          err ? err.description().getUTF8String() : std::string("unknown error")
-      );
-      err = nullptr;
-    }
-  }
+  if (!WMTReadCacheFile(archive_path_.c_str(), nullptr, 0, &size) || !size)
+    return;
+  archive_ = device_.newBinaryArchive(archive_path_.c_str(), err);
   if (!archive_) {
-    archive_ = device_.newBinaryArchive(nullptr, err);
-    if (!archive_) {
-      WARN(
-          "PipelineArchive: cannot create a Metal binary archive; only warm-up is active: ",
-          err ? err.description().getUTF8String() : std::string("unknown error")
-      );
-    }
+    /* for example an archive written by another macOS or GPU driver version */
+    WARN(
+        "PipelineArchive: cannot load ", archive_path_, ", starting an empty archive: ",
+        err ? err.description().getUTF8String() : std::string("unknown error")
+    );
+    return;
   }
+  archive_loaded_ = true;
   archive_handle_ = archive_.handle;
 }
 
@@ -458,79 +452,50 @@ PipelineArchive::NewRenderPipelineState(
      With Metal 4 shaders, MTLBinaryArchive accepts such a pipeline but then cannot write its file ("expecting
      'fragment' stage in pipeline"), so one of them made every write fail and no later run found a pipeline.
      Metal's own cache (com.apple.metal) still keeps these pipelines between runs. */
-  if (!archive_handle_ || !Archivable(info))
+  if (!Archivable(info))
     return device_.newRenderPipelineState(info, err);
-
-  std::shared_lock<std::shared_mutex> lock(archive_rw_);
-  // a faulted write may have turned the archive off since the check above (SaveIfDirty)
-  if (!archive_handle_)
-    return device_.newRenderPipelineState(info, err);
-  info.binary_archives_for_lookup.set(&archive_handle_);
-  info.num_binary_archives_for_lookup = 1;
-  info.keep_for_binary_archive = false;
   if (archive_loaded_) {
+    info.binary_archives_for_lookup.set(&archive_handle_);
+    info.num_binary_archives_for_lookup = 1;
     /* Fail instead of compiling on a miss. Metal does not report whether a
        lookup hit, so this is how hits are counted. */
     info.fail_on_binary_archive_miss = true;
+    /* SC6 fork: a hit belongs in the next written archive, so it keeps its descriptor (NoteMember) */
+    info.keep_for_binary_archive = true;
     auto pso = device_.newRenderPipelineState(info, err);
     if (pso) {
       hits_.fetch_add(1, std::memory_order_relaxed);
+      NoteMember(pso);
       return pso;
     }
     err = nullptr;
   }
   misses_.fetch_add(1, std::memory_order_relaxed);
   info.fail_on_binary_archive_miss = false;
+  info.keep_for_binary_archive = false;
   auto pso = device_.newRenderPipelineState(info, err);
-  add_later = pso != nullptr;
+  add_later = pso != nullptr && writes_on_.load();
   return pso;
-}
-
-/* Mullion: two adds to one archive at the same time leave an entry that Metal
-   faults on, then or when it writes the archive (MTLBinaryArchive_add). So the
-   adds take turns. The caller holds archive_rw_ shared, so no add runs while
-   the archive is serialized. */
-void
-PipelineArchive::AddToArchive(WMT::Object pipeline) {
-  std::lock_guard<mullion::mutex> lock(add_mutex_);
-  archive_.add(pipeline);
 }
 
 void
 PipelineArchive::AddRenderPipeline(WMTRenderPipelineInfo &info) {
-  if (!archive_handle_ || !Archivable(info))
+  if (!writes_on_.load() || !Archivable(info))
     return;
-  {
-    std::shared_lock<std::shared_mutex> lock(archive_rw_);
-    if (!archive_handle_)
-      return;
-    info.binary_archives_for_lookup.set(&archive_handle_);
-    info.num_binary_archives_for_lookup = 1;
-    /* winemetal keeps the descriptor with this second pipeline object, and the
-       add below hands it to the archive. Metal's own cache makes creating the
-       pipeline again cheap. */
-    info.keep_for_binary_archive = true;
-    info.fail_on_binary_archive_miss = false;
-    WMT::Reference<WMT::Error> err;
-    auto pso = device_.newRenderPipelineState(info, err);
-    if (!pso)
-      return;
-    /* Metal names a pipeline it cannot write by its place in the archive. Loaded pipelines come first, so with an
-       empty archive the add number here is close to that place (inferred). */
-    std::string label = std::string("raster=") + (info.rasterization_enabled ? "1" : "0") +
-                        " vertex=" + FunctionName(info.vertex_function) +
-                        " fragment=" + FunctionName(info.fragment_function);
-    WARN(
-        "PipelineArchive: add ", add_number_.fetch_add(1, std::memory_order_relaxed) + 1, " (archive was ",
-        archive_loaded_ ? "loaded" : "empty", "): ", label
-    );
-    AddToArchive(pso);
-    {
-      std::lock_guard<mullion::mutex> pending_lock(pending_mutex_);
-      pending_.push_back({WMT::Reference<WMT::Object>(pso), std::move(label)});
-    }
-  }
-  added_.fetch_add(1, std::memory_order_relaxed);
+  /* winemetal keeps the descriptor with this second pipeline object, so WriteArchive can add it to a fresh
+     archive. Metal's own cache makes creating the pipeline again cheap. */
+  info.keep_for_binary_archive = true;
+  info.fail_on_binary_archive_miss = false;
+  WMT::Reference<WMT::Error> err;
+  auto pso = device_.newRenderPipelineState(info, err);
+  if (!pso)
+    return;
+  WARN(
+      "PipelineArchive: new pipeline ", added_.fetch_add(1, std::memory_order_relaxed) + 1, ": raster=",
+      info.rasterization_enabled ? "1" : "0", " vertex=", FunctionName(info.vertex_function),
+      " fragment=", FunctionName(info.fragment_function)
+  );
+  NoteMember(pso);
   archive_dirty_.store(true);
   MarkChanged();
 }
@@ -540,55 +505,39 @@ PipelineArchive::NewComputePipelineState(
     WMTComputePipelineInfo &info, WMT::Reference<WMT::Error> &err, bool &add_later
 ) {
   add_later = false;
-  if (!archive_handle_)
-    return device_.newComputePipelineState(info, err);
-
-  std::shared_lock<std::shared_mutex> lock(archive_rw_);
-  // a faulted write may have turned the archive off since the check above (SaveIfDirty)
-  if (!archive_handle_)
-    return device_.newComputePipelineState(info, err);
-  info.binary_archives_for_lookup.set(&archive_handle_);
-  info.num_binary_archives_for_lookup = 1;
-  info.keep_for_binary_archive = false;
   if (archive_loaded_) {
+    info.binary_archives_for_lookup.set(&archive_handle_);
+    info.num_binary_archives_for_lookup = 1;
     info.fail_on_binary_archive_miss = true;
+    info.keep_for_binary_archive = true;
     auto pso = device_.newComputePipelineState(info, err);
     if (pso) {
       hits_.fetch_add(1, std::memory_order_relaxed);
+      NoteMember(pso);
       return pso;
     }
     err = nullptr;
   }
   misses_.fetch_add(1, std::memory_order_relaxed);
   info.fail_on_binary_archive_miss = false;
+  info.keep_for_binary_archive = false;
   auto pso = device_.newComputePipelineState(info, err);
-  add_later = pso != nullptr;
+  add_later = pso != nullptr && writes_on_.load();
   return pso;
 }
 
 void
 PipelineArchive::AddComputePipeline(WMTComputePipelineInfo &info) {
-  if (!archive_handle_)
+  if (!writes_on_.load())
     return;
-  {
-    std::shared_lock<std::shared_mutex> lock(archive_rw_);
-    if (!archive_handle_)
-      return;
-    info.binary_archives_for_lookup.set(&archive_handle_);
-    info.num_binary_archives_for_lookup = 1;
-    info.keep_for_binary_archive = true;
-    info.fail_on_binary_archive_miss = false;
-    WMT::Reference<WMT::Error> err;
-    auto pso = device_.newComputePipelineState(info, err);
-    if (!pso)
-      return;
-    AddToArchive(pso);
-    {
-      std::lock_guard<mullion::mutex> pending_lock(pending_mutex_);
-      pending_.push_back({WMT::Reference<WMT::Object>(pso), "compute"});
-    }
-  }
-  added_.fetch_add(1, std::memory_order_relaxed);
+  info.keep_for_binary_archive = true;
+  info.fail_on_binary_archive_miss = false;
+  WMT::Reference<WMT::Error> err;
+  auto pso = device_.newComputePipelineState(info, err);
+  if (!pso)
+    return;
+  WARN("PipelineArchive: new pipeline ", added_.fetch_add(1, std::memory_order_relaxed) + 1, ": compute");
+  NoteMember(pso);
   archive_dirty_.store(true);
   MarkChanged();
 }
@@ -745,191 +694,104 @@ PipelineArchive::OnWarmUpFinished(bool success) {
 }
 
 void
+PipelineArchive::OnEagerWarmUpPlanned(bool eager) {
+  int expected = warm_plan_unknown;
+  warm_plan_.compare_exchange_strong(expected, eager ? warm_plan_running : warm_plan_off);
+}
+
+void
+PipelineArchive::OnStoredShadersCreated() {
+  warm_plan_.store(warm_plan_done);
+}
+
+void
+PipelineArchive::NoteMember(WMT::Object pipeline) {
+  std::lock_guard<mullion::mutex> lock(members_mutex_);
+  members_.push_back(WMT::Reference<WMT::Object>(pipeline));
+}
+
+void
 PipelineArchive::MarkChanged() {
   last_change_.store(clock::now().time_since_epoch().count(), std::memory_order_relaxed);
 }
 
-/* SC6 fork: after Metal refuses to write the archive without a fault, the archive in memory is not safe to write
-   again. On 2026-11-17 a later save in the same run wrote only the pipelines added in that run, and so replaced a
-   5 MB archive with a 78 KB one (inferred from the file contents). So the archive is off for the rest of the run.
-   The refused file moves to <archive>.failed, and an empty file takes its place, so the next run rebuilds the
-   archive from the recorded pipelines (warm-up) without the entry that Metal refused. */
-void
-PipelineArchive::DropAfterFailedWrite() {
-  {
-    std::unique_lock<std::shared_mutex> lock(archive_rw_);
-    archive_handle_ = NULL_OBJECT_HANDLE;
+/* The written archive holds only the pipelines that this run created. When an archive was loaded, the write waits
+   until the warm-up has created every recorded pipeline it can; before that, the new file would hold fewer
+   pipelines than the loaded one. Without an eager warm-up, or at teardown before the warm-up is done, the loaded
+   file stays as it is, and the new pipelines are written in a later run (their records are kept). */
+PipelineArchive::WritePlan
+PipelineArchive::PlanWrite(bool final) {
+  if (!archive_loaded_)
+    return WritePlan::write;
+  switch (warm_plan_.load()) {
+  case warm_plan_off:
+    return WritePlan::keep_file;
+  case warm_plan_done:
+    if (warm_finished_.load(std::memory_order_relaxed) >= warm_queued_.load(std::memory_order_relaxed))
+      return WritePlan::write;
+    [[fallthrough]];
+  default:
+    return final ? WritePlan::keep_file : WritePlan::wait;
   }
-  uint64_t size = 0;
-  std::vector<uint8_t> data;
-  if (WMTReadCacheFile(archive_path_.c_str(), nullptr, 0, &size) && size) {
-    data.resize(size);
-    if (WMTReadCacheFile(archive_path_.c_str(), data.data(), size, &size))
-      WMTWriteCacheFile((archive_path_ + ".failed").c_str(), data.data(), size);
-  }
-  WMTWriteCacheFile(archive_path_.c_str(), nullptr, 0);
-  WARN(
-      "PipelineArchive: the archive is off for this run; the next run rebuilds it, and the old file is ",
-      archive_path_, ".failed"
-  );
 }
 
-PipelineArchive::WriteResult
-PipelineArchive::WriteWith(
-    const std::vector<PendingAdd> &adds, const std::vector<size_t> &chosen, const std::string &path, bool from_file
-) {
+/* SC6 fork: every write builds a fresh archive from all pipelines of this run. Metal refuses to write an archive
+   after pipelines are added to it, if the archive was loaded from a file or was already written once (2026-11-17,
+   native tests and an SC6 session):
+     "expecting 'fragment' stage in pipeline no. N" (loaded archive)
+     "missing 'vertex' stage in pipeline no. N" (archive written once in the same run)
+   Both cases need a new pipeline that shares its vertex function with a pipeline already in the archive, and
+   SC6's layered depth passes (vsgl_ vertex functions) do that. A fresh archive that gets all its pipelines before
+   its only write was accepted each time. A write takes about 7 seconds for 2,000 pipelines, on this saver thread. */
+void
+PipelineArchive::WriteArchive() {
+  auto start = clock::now();
+  std::vector<WMT::Reference<WMT::Object>> members;
+  {
+    std::lock_guard<mullion::mutex> lock(members_mutex_);
+    members = members_;
+  }
   WMT::Reference<WMT::Error> err;
-  auto archive = device_.newBinaryArchive(from_file ? archive_path_.c_str() : nullptr, err);
-  if (!archive)
-    return WriteResult::stop;
-  {
-    std::lock_guard<mullion::mutex> lock(add_mutex_);
-    for (auto index : chosen)
-      archive.add(adds[index].pipeline);
+  auto fresh = device_.newBinaryArchive(nullptr, err);
+  if (!fresh) {
+    writes_on_ = false;
+    WARN(
+        "PipelineArchive: cannot create a Metal binary archive, so nothing is written in this run: ",
+        err ? err.description().getUTF8String() : std::string("unknown error")
+    );
+    return;
   }
+  for (auto &member : members)
+    fresh.add(member);
   err = nullptr;
-  if (!archive.serialize(path.c_str(), err)) {
-    /* a fault: drop the handle without a release, as SaveIfDirty does */
-    archive.handle = NULL_OBJECT_HANDLE;
-    return WriteResult::stop;
-  }
-  return err ? WriteResult::refused : WriteResult::written;
-}
-
-bool
-PipelineArchive::FindRefused(
-    const std::vector<PendingAdd> &adds, size_t begin, size_t end, std::vector<bool> &refused, unsigned &budget
-) {
-  if (begin >= end)
-    return true;
-  if (!budget)
-    return false;
-  budget--;
-  std::vector<size_t> chosen;
-  for (size_t i = begin; i < end; i++)
-    chosen.push_back(i);
-  switch (WriteWith(adds, chosen, archive_path_ + ".probe", archive_loaded_)) {
-  case WriteResult::written:
-    return true;
-  case WriteResult::stop:
-    return false;
-  case WriteResult::refused:
-    break;
-  }
-  if (end - begin == 1) {
-    refused[begin] = true;
-    return true;
-  }
-  size_t middle = begin + (end - begin) / 2;
-  return FindRefused(adds, begin, middle, refused, budget) && FindRefused(adds, middle, end, refused, budget);
-}
-
-/* SC6 fork: Metal refuses some writes with "expecting 'fragment' stage in pipeline no. N", even when every new
-   pipeline has a fragment function. On 2026-11-17 it happened each time new pipelines were added to an archive
-   loaded from its file, but not when the archive started empty. A native Metal test that added a pipeline to the
-   same file wrote it without trouble. So the cause is still unknown. This keeps the loaded pipelines and every new
-   pipeline that Metal accepts:
-   1. Load the file again into a fresh archive, add all new pipelines, and write it.
-   2. If Metal refuses, write fresh copies with halves of the new pipelines to <archive>.probe, until each refused
-      pipeline is alone. The log names each one.
-   3. Write the file with the accepted pipelines.
-   The archive in memory stays off for the rest of the run, because Metal refused to write it. */
-void
-PipelineArchive::RecoverAfterFailedWrite() {
-  std::vector<PendingAdd> adds;
-  {
-    std::unique_lock<std::shared_mutex> lock(archive_rw_);
-    archive_handle_ = NULL_OBJECT_HANDLE;
-    std::lock_guard<mullion::mutex> pending_lock(pending_mutex_);
-    adds.swap(pending_);
-  }
-  if (adds.empty()) {
-    DropAfterFailedWrite();
+  /* winemetal writes <archive>.new and renames it, so the loaded archive keeps its old file */
+  if (!fresh.serialize(archive_path_.c_str(), err)) {
+    /* Mullion: Metal faulted while it wrote the archive, so every later call on it would hang. Drop the handle
+       without a release, which is a call on it too. */
+    fresh.handle = NULL_OBJECT_HANDLE;
+    writes_on_ = false;
+    WARN("PipelineArchive: Metal faulted writing ", archive_path_, "; nothing more is written in this run");
     return;
   }
-  std::vector<size_t> all;
-  for (size_t i = 0; i < adds.size(); i++)
-    all.push_back(i);
-  auto result = WriteWith(adds, all, archive_path_, archive_loaded_);
-  if (result == WriteResult::written) {
+  if (err) {
+    /* the file on disk is unchanged; the records keep the new pipelines for the warm-up of a later run */
+    writes_on_ = false;
     WARN(
-        "PipelineArchive: wrote ", archive_path_, " again from its file with all ", adds.size(),
-        " new pipelines; the archive in memory is off for this run"
+        "PipelineArchive: cannot write ", archive_path_, " with ", members.size(),
+        " pipelines; nothing more is written in this run: ", err.description().getUTF8String()
     );
     return;
   }
-  std::vector<bool> refused(adds.size(), false);
-  unsigned budget = 40; /* each probe writes a whole archive; about 2 x log2(adds) probes per refused pipeline */
-  bool complete = result == WriteResult::refused && FindRefused(adds, 0, adds.size(), refused, budget);
-  WMTWriteCacheFile((archive_path_ + ".probe").c_str(), nullptr, 0);
-  if (!complete) {
-    WARN("PipelineArchive: could not find which new pipelines Metal refuses");
-    DropAfterFailedWrite();
-    return;
-  }
-  std::vector<size_t> accepted;
-  size_t first_refused = adds.size();
-  for (size_t i = 0; i < adds.size(); i++) {
-    if (!refused[i]) {
-      accepted.push_back(i);
-    } else {
-      if (first_refused == adds.size())
-        first_refused = i;
-      WARN("PipelineArchive: Metal refuses new pipeline ", i + 1, " of ", adds.size(), ": ", adds[i].label);
-    }
-  }
-  if (first_refused < adds.size()) {
-    /* tells whether the pipeline is refused by itself or only next to the loaded pipelines */
-    auto alone = WriteWith(adds, {first_refused}, archive_path_ + ".probe", false);
-    WMTWriteCacheFile((archive_path_ + ".probe").c_str(), nullptr, 0);
-    WARN(
-        "PipelineArchive: in an empty archive, Metal ",
-        alone == WriteResult::written ? "accepts" : alone == WriteResult::refused ? "also refuses" : "faulted on",
-        " new pipeline ", first_refused + 1
-    );
-  }
-  /* with no accepted pipeline, the file is already what it should be; writing an unchanged archive can move its
-     file away (seen in a native test) */
-  if (accepted.empty()) {
-    WARN("PipelineArchive: kept ", archive_path_, " unchanged; the archive in memory is off for this run");
-    return;
-  }
-  if (WriteWith(adds, accepted, archive_path_, archive_loaded_) == WriteResult::written) {
-    WARN(
-        "PipelineArchive: wrote ", archive_path_, " with ", accepted.size(), " of ", adds.size(),
-        " new pipelines; the archive in memory is off for this run"
-    );
-    return;
-  }
-  DropAfterFailedWrite();
+  last_write_.store(clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+  auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - start).count();
+  WARN("PipelineArchive: wrote ", archive_path_, " with ", members.size(), " pipelines in ", ms, " ms");
 }
 
 void
-PipelineArchive::SaveIfDirty() {
+PipelineArchive::SaveIfDirty(bool final) {
   std::lock_guard<mullion::mutex> save_lock(save_mutex_);
-  if (archive_handle_ && archive_dirty_.exchange(false)) {
-    WMT::Reference<WMT::Error> err;
-    {
-      /* exclusive: no pipeline may be added while Metal writes the archive */
-      std::unique_lock<std::shared_mutex> lock(archive_rw_);
-      if (!archive_.serialize(archive_path_.c_str(), err)) {
-        /* Mullion: Metal faulted while it wrote the archive, so every later call on it would hang. Stop using it,
-           and drop the handle without a release, which is a call on it too. */
-        archive_.handle = NULL_OBJECT_HANDLE;
-        archive_handle_ = NULL_OBJECT_HANDLE;
-        WARN("PipelineArchive: Metal faulted writing ", archive_path_, "; the archive is off for this run");
-        return;
-      }
-      if (!err) {
-        std::lock_guard<mullion::mutex> pending_lock(pending_mutex_);
-        pending_.clear();
-      }
-    }
-    if (err) {
-      WARN("PipelineArchive: cannot write ", archive_path_, ": ", err.description().getUTF8String());
-      RecoverAfterFailedWrite();
-    }
-  }
+  /* the list and the shaders first: they are quick, and the next run needs them for the warm-up even when the
+     archive is not written */
   if (list_dirty_.exchange(false)) {
     std::vector<uint8_t> data;
     ByteWriter w(data);
@@ -953,6 +815,29 @@ PipelineArchive::SaveIfDirty() {
   }
   if (shaders_dirty_.exchange(false))
     SaveShaders();
+
+  if (!writes_on_.load() || !archive_dirty_.load())
+    return;
+  /* each write takes seconds, so during play the writes are at least kMinWriteInterval apart */
+  auto last_write = clock::time_point(clock::duration(last_write_.load(std::memory_order_relaxed)));
+  if (!final && last_write_.load(std::memory_order_relaxed) && clock::now() - last_write < kMinWriteInterval)
+    return;
+  switch (PlanWrite(final)) {
+  case WritePlan::wait:
+    /* stays dirty; the saver thread asks again */
+    return;
+  case WritePlan::keep_file:
+    archive_dirty_.store(false);
+    WARN(
+        "PipelineArchive: kept ", archive_path_, " as loaded, because the warm-up did not create every recorded "
+        "pipeline; a later run writes the new pipelines"
+    );
+    return;
+  case WritePlan::write:
+    archive_dirty_.store(false);
+    WriteArchive();
+    return;
+  }
 }
 
 void

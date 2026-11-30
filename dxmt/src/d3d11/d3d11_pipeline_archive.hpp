@@ -123,7 +123,8 @@ public:
   /**
   Create a pipeline with an archive lookup. `add_later` is set when the
   archive missed; the caller should call AddRenderPipeline() with the same
-  info after it has published the pipeline.
+  info after it has published the pipeline, so that the next archive write
+  includes it.
    */
   WMT::Reference<WMT::RenderPipelineState>
   NewRenderPipelineState(WMTRenderPipelineInfo &info, WMT::Reference<WMT::Error> &err, bool &add_later);
@@ -148,6 +149,10 @@ public:
     return warm_finished_.load(std::memory_order_relaxed) + warm_failed_.load(std::memory_order_relaxed);
   }
   void OnWarmUpFinished(bool success);
+  /* SC6 fork: the pipeline cache says whether it creates the stored shaders at start (eager warm-up), and when it
+     has created them. After loading an archive, the next write waits for that, so the new file is not smaller. */
+  void OnEagerWarmUpPlanned(bool eager);
+  void OnStoredShadersCreated();
 
   /**
   SC6 fork: keep the DXBC bytecode of a shader the game created, so that the
@@ -176,7 +181,8 @@ private:
   void LoadList();
   void LoadShaders();
   void SaveShaders();
-  void SaveIfDirty();
+  // final: the device is going away, so an archive write that still waits for warm-up keeps the loaded file
+  void SaveIfDirty(bool final = false);
   void SaverThread();
   void MarkChanged();
 
@@ -187,39 +193,27 @@ private:
   std::string list_path_;
   std::string shaders_path_;
 
-  /* Shared by pipeline compiles that read or add to the archive, exclusive
-     while the archive is serialized. */
-  void AddToArchive(WMT::Object pipeline);
-  // turns the archive off and sets its file aside after Metal refuses to write it
-  void DropAfterFailedWrite();
+  /* SC6 fork: every pipeline that belongs in the next written archive: each lookup hit and each new pipeline of
+     this run. Each pipeline object keeps its descriptor (winemetal), so WriteArchive can add it to a fresh
+     archive. */
+  void NoteMember(WMT::Object pipeline);
+  enum class WritePlan { wait, write, keep_file };
+  WritePlan PlanWrite(bool final);
+  // writes a fresh archive with every member (see the comment at its definition)
+  void WriteArchive();
+  mullion::mutex members_mutex_;
+  std::vector<WMT::Reference<WMT::Object>> members_;
+  // false after a write failed or faulted: nothing more is written in this run
+  std::atomic<bool> writes_on_ = true;
+  std::atomic<int64_t> last_write_ = 0;
+  enum WarmUpPlan : int { warm_plan_unknown, warm_plan_off, warm_plan_running, warm_plan_done };
+  std::atomic<int> warm_plan_ = warm_plan_unknown;
 
-  /* SC6 fork: a pipeline added since the last good write. The pipeline object keeps its descriptor (winemetal), so
-     it can be added again to a fresh copy of the archive file after Metal refuses a write. */
-  struct PendingAdd {
-    WMT::Reference<WMT::Object> pipeline;
-    std::string label;
-  };
-  enum class WriteResult { written, refused, stop };
-  /* loads the archive file again (or starts empty), adds the chosen pending pipelines, and writes the result to
-     path */
-  WriteResult WriteWith(const std::vector<PendingAdd> &adds, const std::vector<size_t> &chosen, const std::string &path,
-                        bool from_file);
-  // splits [begin, end) until each refused pipeline is alone; false when it had to stop early
-  bool FindRefused(const std::vector<PendingAdd> &adds, size_t begin, size_t end, std::vector<bool> &refused,
-                   unsigned &budget);
-  // after Metal refuses a write: saves the archive file with every new pipeline that Metal accepts
-  void RecoverAfterFailedWrite();
-  mullion::mutex pending_mutex_;
-  std::vector<PendingAdd> pending_; /* added under archive_rw_ shared, taken under archive_rw_ exclusive */
-  std::atomic<uint64_t> add_number_ = 0;
-
-  std::shared_mutex archive_rw_;
-  // one MTLBinaryArchive_add at a time (AddToArchive)
-  mullion::mutex add_mutex_;
+  /* the archive loaded from the file, for lookups only; never added to and never written */
   WMT::Reference<WMT::BinaryArchive> archive_;
   obj_handle_t archive_handle_ = NULL_OBJECT_HANDLE;
-  /* false when the archive started empty: then every lookup would miss, so
-     the extra fail-on-miss attempt is skipped */
+  /* false when no archive was loaded: then every lookup would miss, so the
+     lookup is skipped */
   bool archive_loaded_ = false;
 
   mullion::mutex records_mutex_;
