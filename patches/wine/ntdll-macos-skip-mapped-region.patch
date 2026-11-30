@@ -1,0 +1,62 @@
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -1271,7 +1271,47 @@
+     *base_ptr = base;
+     *end_ptr = end;
+     return first;
++}
++
++
++#ifdef __APPLE__
++/***********************************************************************
++ *           skip_mapped_region
++ *
++ * Return the next start address to try after a fixed map at start failed.
++ * macOS maps memory that Wine has no view for (dyld's shared cache, system
++ * libraries). Stepping over it one alignment unit at a time can take millions
++ * of failed mach_vm_map() calls, so ask the kernel where the occupied region
++ * ends and jump past it. Every address skipped would also have overlapped that
++ * region, so the first fitting address stays the same.
++ */
++static void *skip_mapped_region( void *start, size_t size, ptrdiff_t step )
++{
++    mach_vm_address_t addr = (mach_vm_address_t)start;
++    mach_vm_size_t region_size = 0;
++    vm_region_basic_info_data_64_t info;
++    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
++    mach_port_t object = MACH_PORT_NULL;
++    char *next = (char *)start + step;
++    char *skip;
++
++    if (mach_vm_region( mach_task_self(), &addr, &region_size, VM_REGION_BASIC_INFO_64,
++                        (vm_region_info_t)&info, &count, &object ) != KERN_SUCCESS)
++        return next;
++    if (object != MACH_PORT_NULL) mach_port_deallocate( mach_task_self(), object );
++    /* the region found must overlap the range that failed */
++    if (addr >= (mach_vm_address_t)start + size) return next;
++
++    if (step > 0)
++    {
++        skip = (char *)(((addr + region_size) + step - 1) & ~(mach_vm_address_t)(step - 1));
++        return max( skip, next );
++    }
++    if (addr < size) return next;
++    skip = (char *)((addr - size) & ~(mach_vm_address_t)(-step - 1));
++    return min( skip, next );
+ }
++#endif
+ 
+ 
+ /***********************************************************************
+@@ -1297,7 +1337,11 @@
+             (step < 0 && (char *)start - (char *)base < -step) ||
+             step == 0)
+             break;
++#ifdef __APPLE__
++        start = skip_mapped_region( start, size, step );
++#else
+         start = (char *)start + step;
++#endif
+     }
+ 
+     return NULL;

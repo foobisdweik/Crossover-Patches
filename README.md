@@ -16,6 +16,7 @@ This repository holds all the work on running SoulCalibur VI (SC6) well on Apple
 | `config/`, `mods/`, `re/` | Engine settings, mod pak builds and reverse-engineering notes | yes, except built and machine-local files |
 | `dxmt/` | The DXMT fork. Build folder: `dxmt/build-mm` | yes, except build output |
 | `toolchains/` | LLVM, llvm-mingw and Wine toolchains for the DXMT build (about 5.5 GB). `dxmt/toolchains` links here | no; `deps.lock` pins them |
+| `patches/wine/` | Patches to CrossOver Preview's own Wine, with build and install steps | yes |
 | `runtimes/` | Other Wine builds to test DXMT in, such as MetalSharp-Wine | no; `deps.lock` pins them |
 | `reference/crossover-sources/` | The source code of the installed CrossOver Preview, for reading only | no |
 | `data/` | Links to folders outside the repository: `bottle`, `game`, `sc6vrr-shaders` (the shader dump) and `app-support` (staged builds, backups and logs) | no |
