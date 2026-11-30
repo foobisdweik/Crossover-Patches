@@ -449,6 +449,37 @@ public:
       dstModeId += 1;
     }
 
+    // A Mac panel lists only its own aspect ratio, so a 16:10 panel has no 16:9 mode. Windows GPU scaling offers
+    // the common 16:9 sizes as well, and some games need one: Divekick reads a null resolution widget without it.
+    // dxgi.scaledModes adds them at the current refresh rate, up to the largest real mode, unless one is real
+    if (options_.scaledModes && dstModeId) {
+      static const uint32_t sizes[][2] = {{1280, 720},  {1366, 768},  {1600, 900},
+                                          {1920, 1080}, {2560, 1440}, {3200, 1800}};
+      wsi::WsiMode cur = {};
+      wsi::getCurrentDisplayMode(monitor_, &cur);
+      uint32_t maxW = 0, maxH = 0;
+      std::vector<std::pair<uint32_t, uint32_t>> real;
+      for (uint32_t id = 0; wsi::getDisplayMode(monitor_, id, &devMode); id++) {
+        maxW = std::max(maxW, devMode.width);
+        maxH = std::max(maxH, devMode.height);
+        real.emplace_back(devMode.width, devMode.height);
+      }
+      for (auto &s : sizes) {
+        if (s[0] > maxW || s[1] > maxH || std::find(real.begin(), real.end(), std::pair(s[0], s[1])) != real.end())
+          continue;
+        if (pDesc != nullptr) {
+          wsi::WsiMode m = cur;
+          m.width = s[0];
+          m.height = s[1];
+          m.interlaced = false;
+          DXGI_MODE_DESC1 mode = ConvertDisplayMode(m);
+          mode.Format = EnumFormat;
+          modeList.push_back(mode);
+        }
+        dstModeId += 1;
+      }
+    }
+
     // Sort display modes by width, height and refresh rate,
     // in that order. Some games rely on correct ordering.
     std::sort(modeList.begin(), modeList.end(),

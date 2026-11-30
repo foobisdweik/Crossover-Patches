@@ -28,6 +28,9 @@ struct DxgiOptions {
   /// recommends). Titles size their streaming to the adapter's memory and the budget: a Mac of 16 GB shares it with
   /// everything else (dttdrv/mullion#32, Starfield)
   uint64_t maxDeviceMemory;
+  /// Add the common 16:9 sizes to the display mode list, as Windows GPU scaling does (dxgi.scaledModes). A Mac
+  /// panel is 16:10, and a game that finds no 16:9 mode can fail in its video options (Divekick crashes)
+  bool scaledModes;
 };
 
 } // namespace mullion
