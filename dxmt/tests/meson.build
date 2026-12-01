@@ -49,6 +49,7 @@ if test_d3d12
   configure_file(output: 'feature_levels.hpp', configuration: data)
   subdir('d3d12')
   subdir('perf')
+  subdir('compare')
 endif
 test('com_pointer', executable('com_pointer', 'com_pointer.cpp', override_options : ['cpp_std=c++20']))
 # Wine's i386 ucrtbase has no powf; mingw still imports it. a stub keeps PE32 tests

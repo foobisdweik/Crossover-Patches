@@ -1306,12 +1306,14 @@ public:
         return S_OK;
       }
       // D3D12_FORMAT_SUPPORT1 and 2 share D3D11's bit values, but for D3D11's mip generation, CPU access and sharing
+      uint32_t support1, support2;
       HRESULT hr = MTLQueryDXGIFormatSupport(
-          GetMTLDevice(), out->Format, [this](WMTPixelFormat f) { return GetMTLPixelFormatCapability(f); },
-          *reinterpret_cast<uint32_t *>(&out->Support1), *reinterpret_cast<uint32_t *>(&out->Support2)
+          GetMTLDevice(), out->Format, [this](WMTPixelFormat f) { return GetMTLPixelFormatCapability(f); }, support1,
+          support2
       );
-      out->Support1 &= ~D3D12_FORMAT_SUPPORT1(D3D11_FORMAT_SUPPORT_MIP_AUTOGEN | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE);
-      out->Support2 &= ~D3D12_FORMAT_SUPPORT2(D3D11_FORMAT_SUPPORT2_SHAREABLE);
+      out->Support1 =
+          D3D12_FORMAT_SUPPORT1(support1 & ~(D3D11_FORMAT_SUPPORT_MIP_AUTOGEN | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE));
+      out->Support2 = D3D12_FORMAT_SUPPORT2(support2 & ~D3D11_FORMAT_SUPPORT2_SHAREABLE);
       return hr;
     }
     // 64-bit atomics on typed resources, groupshared memory and descriptor heap resources, which the shader compiler
@@ -2620,9 +2622,13 @@ public:
       } else {
         WMTTextureInfo texture_info{};
         if (FAILED(PopulateWMTTextureInfo(this, texture_info, *desc))) {
-          WARN("GetResourceAllocationInfo: texture of dimension ", desc->Dimension, ", format ", desc->Format, ", ",
-               desc->Width, "x", desc->Height, "x", desc->DepthOrArraySize, ", ", desc->MipLevels, " levels, ",
-               desc->SampleDesc.Count, " samples, layout ", desc->Layout, ", flags ", desc->Flags, " is refused");
+          // 4KB is asked for to learn whether it is given (PopulateWMTTextureInfo)
+          Logger::log(desc->Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT ? LogLevel::Debug : LogLevel::Warn,
+                      str::format("GetResourceAllocationInfo: texture of dimension ", desc->Dimension, ", format ",
+                                  desc->Format, ", ", desc->Width, "x", desc->Height, "x", desc->DepthOrArraySize, ", ",
+                                  desc->MipLevels, " levels, ", desc->SampleDesc.Count, " samples, layout ",
+                                  desc->Layout, ", flags ", desc->Flags, ", alignment ", desc->Alignment,
+                                  " is refused"));
           goto invalid;
         }
         MTL_DXGI_FORMAT_DESC format;

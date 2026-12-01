@@ -4789,11 +4789,15 @@ CREATES(_MTLDevice_newMTL4CommandQueue)(void *obj) {
   return STATUS_SUCCESS;
 }
 
-/* the WMTSparse* operations are Metal's MTL4 sparse mapping operations, field for field */
+/* the WMTSparse* operations are Metal's MTL4 sparse mapping operations, field for field. a sizeof is answered at
+ * compile time, on any macOS, so these need no availability check */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
 _Static_assert(sizeof(struct WMTSparseBufferMapping) == sizeof(MTL4UpdateSparseBufferMappingOperation), "");
 _Static_assert(sizeof(struct WMTSparseTextureMapping) == sizeof(MTL4UpdateSparseTextureMappingOperation), "");
 _Static_assert(sizeof(struct WMTSparseBufferMappingCopy) == sizeof(MTL4CopySparseBufferMappingOperation), "");
 _Static_assert(sizeof(struct WMTSparseTextureMappingCopy) == sizeof(MTL4CopySparseTextureMappingOperation), "");
+#pragma clang diagnostic pop
 
 static NTSTATUS
 _MTL4CommandQueue_updateMappings(void *obj) {
@@ -5724,7 +5728,7 @@ _MTLDevice_sparseResidencyInTiles(void *obj) {
   struct unixcall_generic_obj_uint64_ret *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->handle;
   params->ret = 0;
-  if (@available(macOS 26.0, *)) {
+  if (@available(macOS 26.4, *)) {
     @autoreleasepool {
       const MTLSparsePageSize page_size = MTLSparsePageSize16;
       NSUInteger page = [device supportsPlacementSparse] ? [device sparseTileSizeInBytesForSparsePageSize:page_size] : 0;
@@ -6016,6 +6020,8 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Encoder : NSObject {
   bool render;
   // a compute encoder that updates a fence of its own overlaps other passes: its end leaves the buffer's fence
   bool overlaps;
+  // the pass copied or filled: a timestamp written after that alone is not after it (metal4_stamp_after_blits)
+  bool blits;
 }
 @end
 
@@ -6356,6 +6362,45 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
   return STATUS_SUCCESS;
 }
 
+// a kernel that does nothing, made once per device
+static id<MTLComputePipelineState>
+empty_kernel(id<MTLDevice> device) {
+  static char key;
+  @synchronized(device) {
+    id<MTLComputePipelineState> pipeline = objc_getAssociatedObject(device, &key);
+    if (!pipeline) {
+      id<MTLLibrary> library = [device newLibraryWithSource:@"[[kernel]] void empty() {}" options:nil error:nil];
+      id<MTLFunction> function = [library newFunctionWithName:@"empty"];
+      pipeline = function ? [device newComputePipelineStateWithFunction:function error:nil] : nil;
+      objc_setAssociatedObject(device, &key, pipeline, OBJC_ASSOCIATION_RETAIN);
+      [pipeline release];
+      [function release];
+      [library release];
+    }
+    return pipeline;
+  }
+}
+
+// a timestamp a Metal 4 compute encoder writes after copies and fills does not wait for them: with 64 MB copied and
+// filled between four timestamps, all four read the same tick, with a barrier before each too (M5 Pro, macOS 27.3,
+// lanes/2026-11-30-dmn/probes/m4stamp.m). one after a dispatch waits for it, and a dispatch after a barrier waits for
+// the copies: so an empty one goes before the timestamp
+static void
+API_AVAILABLE(macos(26.0)) metal4_stamp_after_blits(MullionMetal4Encoder *state) {
+  if (!state->blits)
+    return;
+  id<MTL4ComputeCommandEncoder> encoder = (id<MTL4ComputeCommandEncoder>)state->encoder;
+  id<MTLComputePipelineState> pipeline = empty_kernel(state->owner->device);
+  if (!pipeline)
+    return;
+  [encoder barrierAfterEncoderStages:MTLStageBlit
+                 beforeEncoderStages:MTLStageDispatch
+                   visibilityOptions:MTL4VisibilityOptionNone];
+  [encoder setComputePipelineState:pipeline];
+  [encoder dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+  state->blits = false;
+}
+
 static void
 API_AVAILABLE(macos(26.0)) metal4_begin_samples(
     MullionMetal4Encoder *state, const struct WMTSampleBufferAttachmentInfo *sample
@@ -6418,6 +6463,7 @@ _MTL4CommandBuffer_encoder(void *obj) {
         sample->start_of_encoder_sample_index = owner->stamp_index;
       }
       owner->stamp_heap = 0;
+      state->blits = false;
       metal4_begin_samples(state, sample ? &start : NULL);
       p->ret = (obj_handle_t)state;
       return STATUS_SUCCESS;
@@ -6577,6 +6623,7 @@ _MTL4CommandEncoder_endEncoding(void *obj) {
                                  intoHeap:(id<MTL4CounterHeap>)state->samples.sample_buffer
                                   atIndex:state->samples.end_of_encoder_sample_index];
       } else {
+        metal4_stamp_after_blits(state);
         [(id<MTL4ComputeCommandEncoder>)state->encoder
             writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
                                  intoHeap:(id<MTL4CounterHeap>)state->samples.sample_buffer
@@ -7566,6 +7613,7 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
 static void
 API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct wmtcmd_base *next) {
   id<MTL4ComputeCommandEncoder> encoder = (id<MTL4ComputeCommandEncoder>)state->encoder;
+  state->blits |= next != NULL;
   while (next && !state->owner->feedback.error) {
     switch ((enum WMTBlitCommandType)next->type) {
     default:
