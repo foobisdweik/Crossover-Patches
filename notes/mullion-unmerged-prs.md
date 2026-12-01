@@ -35,3 +35,19 @@ The source was the local branch `merge-prep` in `~/Developer/mullion`, at `f4daf
 - #244: the tests `d3d9_lifecycle_lost` and `d3d9_lifecycle_reset` fail, because no source file reads `MULLION_D3D11_FAULT_DEVICE`. That test hook exists only in closed PR #74.
 - #244: `enable_d3d9` is off by default (`meson.options`), so D3D9 builds only with `-Denable_d3d9=true`.
 - #392: the D3D12 core DLL is now `mullion_d3d12core.dll`. SC6 uses D3D11, so this changes only which files an install copies.
+
+## Merge of 2026-11-30 (evening)
+
+`dxmt/` moved to Mullion `main` at `467dd437` (merge `f61a3614`). Upstream had merged #388, #393, #395, #397, #398 and #399 by then, with the same commits, so they merged cleanly.
+
+| PR or branch | State on 2026-11-30 | What happened here |
+| --- | --- | --- |
+| #419 `forced-sample-count` (`26769b13`) | open, not a draft | Merged (`3ec37572`). Packed varyings (SC6) now split for a forced sample count. |
+| #420 `raster-rules` (`5767b8e4`) | draft | Not merged. It conflicts with #419 in 24 places, mostly `dxbc_converter_gs.cpp`. Wait for its rebase onto #419. |
+| #396 (`9e93607c`) | closed, not merged | Reverted (`fcd59e37`). D3D10.1 accepts 9_x feature levels. |
+| #389 (`b299ac99`) | open | Not merged. It needs `MemoryEffects`, which LLVM 16 added, and `toolchains/llvm` here is LLVM 15.0.7. |
+| #390, #391, #392, #394, #244 | open | Already here since `24a1bedd`, heads unchanged. |
+| #160 | open | Not merged. It is a second D3D9 front end, and #244 is already here. |
+| branch `d3d12-counter-heap-limit` (`eb561000`) | no PR | Not merged. Mullion `main` already caps counter samples at 4096 (`30784fd9`). |
+
+Upstream DXMT (`3Shain/dxmt`) `main` at `f0f90000` was not merged. It has 28 commits after `0df86108`, the last upstream commit here, and they include `feat/d3d12-10`. A trial merge gave about 80 conflict hunks and three files that Mullion deleted. Mullion implements the same D3D12 features its own way (ExecuteIndirect, occlusion queries, mesh draws, `simd_ballot`). Its D3D12 buffer already refuses a DSV, and its D3D11 shared textures already wait for initialization. Only `faa73e4a` (D3D11 reports `D3D11_SHARED_RESOURCE_TIER_3`) applied cleanly, and it was left out: Mullion reports tier 0, and nobody has checked whether Mullion's sharing supports tier 3.
