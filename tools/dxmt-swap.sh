@@ -21,7 +21,7 @@
 # The shader caches stay separate per build: the fork uses
 # $DARWIN_USER_CACHE_DIR/dxmt/, Mullion uses .../mullion/.
 set -euo pipefail
-data="$HOME/Library/Application Support/SC6-VRR"
+data=${SC6_VRR_DATA:-$HOME/Library/Application Support/SC6-VRR}  # that default is a link to /Volumes/Meow, which may be unmounted
 cx=${CROSSOVER_APP:-/Applications/CrossOver Preview.app}/Contents/SharedSupport/CrossOver/lib/dxmt
 files=(aarch64-windows/{d3d10core,d3d11,dxgi,nvapi64,nvngx,winemetal}.dll aarch64-unix/winemetal.so)
 typeset -A alias=(
