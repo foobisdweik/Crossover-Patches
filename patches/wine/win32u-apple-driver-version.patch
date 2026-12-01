@@ -1,0 +1,23 @@
+win32u: report a usable driver version for Apple GPUs
+
+Ported from dappermint/winecx (branch wine1119), commit
+1ef910da175bb5f90f6d92c79f9f5e094350bbbe ("win32u: report a usable driver
+version for apple gpus"). Applies after ntdll-unwind-uninit-module.patch,
+against CrossOver Preview 27.0.0.41303 (Wine 11.21).
+
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index 13dabfe..28b7ea0 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -1146,6 +1146,11 @@ static const char* driver_vendor_to_version( UINT16 vendor )
+     case 0x8086: /* Intel */    return "35.0.101.6314";
+     case 0x1002: /* AMD */      return "35.0.21025.1024";
+     case 0x10de: /* Nvidia */   return "35.0.15.6094";
++    /* Apple GPUs have no PCI driver revision, so every value here is invented
++     * either way. The default decodes to 010.00 under the vendor parsers that
++     * strip the dots and keep the last five digits, which is below the minimum
++     * those titles accept, and they refuse to start rather than degrade. */
++    case 0x106b: /* Apple */    return "35.0.15.6094";
+     default:                    return "35.0.10.1000";
+     }
+ }
