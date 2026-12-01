@@ -54,6 +54,7 @@ public:
       split_reason = !pDesc->PixelShader || !pDesc->RasterizationEnabled ? "no pixel shader"
                      : pDesc->GSPassthrough != ~0u || pDesc->GeometryShader ? "a geometry shader"
                      : pDesc->SampleMask != 0xffffffff                       ? "a partial sample mask"
+                     : pDesc->ForcedSamples                                   ? "a forced sample count"
                      : ps.FineShading                                         ? "the pixel shader evaluates or runs per sample"
                      : ps.VertexValues                                        ? "the pixel shader reads inputs at vertices"
                                                                               : nullptr;

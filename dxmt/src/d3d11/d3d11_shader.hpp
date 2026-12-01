@@ -125,6 +125,9 @@ struct ShaderVariantPixel {
   bool single_raster_sample = false;
   bool paired_samples = false;
   uint32_t clip_distances = 0;
+  // a target-independent rasterizer's samples, and whether it rasterizes hulls (SM50_SHADER_PSO_PIXEL_SHADER_DATA)
+  uint32_t forced_samples = 0;
+  bool forced_hull = false;
   std::array<uint32_t, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.pixel_formats)> pixel_formats{};
   std::array<SM50_SHADER_BLEND, std::size(SM50_SHADER_PSO_PIXEL_SHADER_DATA{}.blend)> blend{};
   /* SC6 fork: the inputs come packed (SM50_SHADER_PSO_PIXEL_SHADER_DATA's packed_varyings) */
@@ -191,6 +194,19 @@ struct ShaderVariantGeometryLayeredVertex {
   bool operator==(const this_type &rhs) const = default;
 };
 
+// what a target-independent rasterizer's mesh stage takes of the pixel shader (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA's
+// conservative members): it passes the vertex shader's primitives on conservatively, as hulls or not, and blends the
+// shader's inputs as it interpolates them
+struct ShaderVariantConservative {
+  using this_type = ShaderVariantConservative;
+  bool on = false;
+  bool hull = false;
+  bool barycentrics = false;
+  uint32_t flat_inputs = 0;
+  uint32_t noperspective_inputs = 0;
+  bool operator==(const this_type &rhs) const = default;
+};
+
 // a variant of the geometry shader, or of the vertex shader itself for stream output alone
 struct ShaderVariantGeometry {
   using this_type = ShaderVariantGeometry;
@@ -199,6 +215,7 @@ struct ShaderVariantGeometry {
   ShaderVariantStreamOutput stream_output;
   bool pipeline_statistics;
   bool clip_distance_varyings;
+  ShaderVariantConservative conservative{};
   bool operator==(const this_type &rhs) const = default;
 };
 
