@@ -9,7 +9,7 @@ remove=0; [[ ${1:-} == --remove ]] && remove=1
 here=${0:A:h}
 bottle=${SC6_BOTTLE:-SC6-FEX}
 ini="$HOME/Library/Application Support/CrossOver/Bottles/$bottle/drive_c/users/crossover/AppData/Local/SoulcaliburVI/Saved/Config/WindowsNoEditor/Engine.ini"
-pgrep -f -q '[S]oulcaliburVI.exe' && { print -u2 "Quit SoulCalibur VI first: it rewrites Engine.ini when it exits."; exit 1; }
+pgrep -f -q '^[A-Za-z]:.*SoulcaliburVI[.]exe' && { print -u2 "Quit SoulCalibur VI first: it rewrites Engine.ini when it exits."; exit 1; }
 [[ -f $ini ]] || { print -u2 "Missing: $ini"; exit 1; }
 [[ -f $ini.before-sc6vrr-settings ]] || cp -p "$ini" "$ini.before-sc6vrr-settings"
 /usr/bin/python3 -I - "$here/Engine.SystemSettings.ini" "$ini" $remove <<'PY'

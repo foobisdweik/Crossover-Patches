@@ -37,7 +37,7 @@ if pmset -g | grep -q 'lowpowermode *1'; then
 fi
 # While the game runs, extra reads could cause stutter. The game keeps its own
 # files cached by reading them.
-if pgrep -f -q '[S]oulcaliburVI.exe'; then
+if pgrep -f -q '^[A-Za-z]:.*SoulcaliburVI[.]exe'; then
   stamp "skipped: the game is running"; exit 0
 fi
 [[ -d $game ]] || { stamp "skipped: game folder missing"; exit 0; }

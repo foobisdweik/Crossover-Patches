@@ -45,7 +45,7 @@ bundle_id=${SC6_BUNDLE_ID:-local.sc6vrr.soulcalibur6}
 app="$out_dir/SoulCalibur VI.app"
 game="$app/Contents/Helpers/SoulCalibur VI Game.app"
 dxmt_files=(x86_64-windows/{d3d10core,d3d11,dxgi,winemetal,nvapi64,nvngx}.dll x86_64-unix/winemetal.so)
-pgrep -f -q '[S]oulcaliburVI' && { print -u2 "Quit SoulCalibur VI before rebuilding its bundle."; exit 1; }
+pgrep -f -q '^[A-Za-z]:.*SoulcaliburVI[.]exe' && { print -u2 "Quit SoulCalibur VI before rebuilding its bundle."; exit 1; }
 [[ -f $win64/SoulcaliburVI.exe ]] || { print -u2 "The game is missing: $win64/SoulcaliburVI.exe"; exit 1; }
 
 # Capture the environment that CrossOver gives the first Wine process.

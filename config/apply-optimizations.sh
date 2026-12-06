@@ -37,7 +37,9 @@ note() {
   fi
 }
 
-if pgrep -f -q '[S]oulcaliburVI.exe'; then
+# Wine shows the game with its Windows command line (C:\...\SoulcaliburVI.exe).
+# A looser pattern also matched warm-paks.sh reading the game's files with cat.
+if pgrep -f -q '^[A-Za-z]:.*SoulcaliburVI[.]exe'; then
   note "the game is running, so Engine.ini stays as it is until the next sync"
   exit 0
 fi

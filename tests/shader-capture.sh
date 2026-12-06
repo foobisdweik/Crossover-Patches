@@ -33,7 +33,7 @@ dll=$win64/dinput8.dll
 out="$HOME/Library/Application Support/SC6-VRR/native-investigation/shaders/$bottle"
 to_windows() { print -r -- "Z:${1//\//\\}"; }
 
-game_running() { pgrep -f -q 'SoulcaliburVI'; }
+game_running() { pgrep -f -q '^[A-Za-z]:.*SoulcaliburVI[.]exe'; }
 # Any build of this DLL contains this variable name; other DLLs (for example,
 # the Codex recorder) do not.
 is_sc6vrr() { [[ -f $1 ]] && grep -q -a SC6VRR_SHADER_DIR "$1"; }
