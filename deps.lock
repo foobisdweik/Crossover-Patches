@@ -12,7 +12,7 @@
 #   strip    tar only: how many leading path parts to remove when unpacking ("-" for the other kinds)
 #   url      the download or clone URL ("-" for manual)
 #
-# The build pins match dxmt/.github/workflows/ci.yml, so a local build uses the same inputs as upstream CI.
+# The build pins match Mullion's .github/workflows/ci.yml, so a local build uses the same inputs as upstream CI.
 # GitHub publishes the SHA-256 hash of each release file, so a new pin can be read without a download:
 #   gh api repos/<owner>/<repo>/releases/tags/<tag> -q '.assets[] | .name + " " + .digest'
 
