@@ -67,7 +67,6 @@ print -rl -- "  "${^sc6_launch_env}
 [[ $(stat -f %m:%z "$sc6_ini") == $stamp ]] && break
 sleep 1
 done
-# The [optimizations] toggles that d3d11.dll cannot apply itself
-# (PostProcessingOff, in Engine.ini)
+# PostProcessingOff, which changes the game's Engine.ini
 "$repo/config/apply-optimizations.sh" || print -u2 "config/apply-optimizations.sh failed"
 

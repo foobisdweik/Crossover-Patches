@@ -1,9 +1,6 @@
 #!/bin/zsh
-# Apply the parts of sc6vrr.ini's [optimizations] section (next to
-# SoulcaliburVI.exe) that
-# d3d11.dll cannot apply itself. d3d11.dll reads every other toggle, and
-# follows changes to that section while the game runs
-# (src/d3d11/d3d11_sc6_toggles.hpp in dxmt-SC6).
+# Apply PostProcessingOff from the [launch] section of sc6vrr.ini (next to
+# SoulcaliburVI.exe) to the game's Engine.ini.
 #
 #   PostProcessingOff = true    merge config/Engine.SystemSettings.ini into the
 #                               game's Engine.ini (apply-system-settings.sh)
@@ -27,7 +24,7 @@ log="$HOME/Library/Application Support/SC6-VRR/logs/sc6-optimizations-watch.log"
 source "$here/../tools/gamemode/ini-env.sh"
 
 value() {  # value <name> <default>: true or false
-  case ${(L)$(sc6_ini_get optimizations "$1" "")} in
+  case ${(L)$(sc6_ini_get launch "$1" "")} in
     true|1|on|yes) print true ;; false|0|off|no) print false ;; *) print $2 ;; esac
 }
 off=$(value PostProcessingOff true)
