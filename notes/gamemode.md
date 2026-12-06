@@ -9,11 +9,11 @@ See [Final app bundle](#final-app-bundle-2026-10-17).
 Quit FineTune and BetterDisplay before playing, or presentation is `Composited`.
 See [Game Mode works through the bundle](#game-mode-works-through-the-bundle-2026-10-17).
 
-## Earlier launcher (2026-10-17)
+## Earlier launcher (2026-10-17, removed 2026-12-06)
 
-`dll/launch.sh` still works for the CrossOver Preview `SC6-Rosetta` bottle, but it only forces the global Game Mode switch.
-It keeps stock frame timing. The frame-rate changes were reverted on 2026-10-17 (backup branch `backup/pre-framerate-revert-20261017`).
-It uses the installed `crossover-gamemode` helper to manage Game Mode.
+`dll/launch.sh` launched SC6 in the CrossOver Preview `SC6-Rosetta` bottle from the terminal. It only forced the global Game Mode switch, so the app bundle above replaced it, and it was removed on 2026-12-06. The findings below about the `crossover-gamemode` helper still hold.
+It kept stock frame timing. The frame-rate changes were reverted on 2026-10-17 (backup branch `backup/pre-framerate-revert-20261017`).
+It used the installed `crossover-gamemode` helper to manage Game Mode.
 The helper restores the previous policy after every tracked game exits.
 
 Wine can report a renamed temporary loader instead of a path inside CrossOver.

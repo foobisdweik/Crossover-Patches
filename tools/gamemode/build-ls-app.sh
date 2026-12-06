@@ -61,8 +61,8 @@ chmod +x "$work/dump.sh"
 [[ -s $work/env.txt ]] || { print -u2 "Could not capture CrossOver's Wine environment."; exit 1; }
 loader=$(grep '^CX_WINELOADER=' "$work/env.txt" | cut -d= -f2-)
 
-# The presentation settings, shared with dll/launch.sh. This also checks that
-# Preview's DXMT matches the staged custom build.
+# The presentation settings. This also checks that Preview's lib/dxmt
+# matches the installed Mullion build.
 source "$repo/tools/gamemode/launch-env.sh"
 # Keep only the fixed values; the launcher adds the [launch] values each time.
 sc6_env_list=("WINEDLLOVERRIDES=d3d11,dxgi,winemetal=b" "CX_GRAPHICS_BACKEND=dxmt")
