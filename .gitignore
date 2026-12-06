@@ -34,6 +34,8 @@ tools/profile/bin/
 /toolchains/
 /runtimes/
 /reference/
+# CrossOver Preview source release (CrossOver's own Wine, DXMT, DXVK and the rest), for reading only
+/sources/
 /data/
 /.claude/
 
