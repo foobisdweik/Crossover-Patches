@@ -9,6 +9,7 @@ These patches change CrossOver Preview's own Wine. They apply to the CrossOver s
 | `ntdll-unwind-uninit-module.patch` | `virtual_unwind()` read an unset `module` pointer after a fault in macOS code, so Wine could call a macOS personality routine as a Windows handler and overflow the stack. From dappermint/winecx d83e9752e0 | `lib/wine/x86_64-windows/ntdll.dll` only (Rosetta bottles). Not built yet |
 | `win32u-apple-driver-version.patch` | Apple GPUs reported driver `35.0.10.1000`, which games decode as 010.00 and reject. Now `35.0.15.6094`. From 1ef910da17 | `lib/wine/aarch64-unix/win32u.so` |
 | `win32u-d3dmetal-adapter-identity.patch` | When `D3DM_VENDOR_ID`, `D3DM_DEVICE_ID` or `D3DM_DEVICE_DESCRIPTION` is set, the registry adapter entry uses those values, so it matches what D3DMetal reports to DXGI. From e1b410a5fd | `lib/wine/aarch64-unix/win32u.so` |
+| `winemac-onmainthread-reentrancy.patch` | `OnMainThread()` queued its block for the main run loop and waited, even when the caller was the main thread. `-[WineContentView viewWillDraw]` reaches it through `macdrv_update_opengl_context()`, so a window with an OpenGL context could freeze the main thread forever (seen with ReShade 6.8.0 setup, a WPF app on wine-mono). The block now runs inline on the main thread | `lib/wine/aarch64-unix/winemac.so` and `lib/wine/x86_64-unix/winemac.so` |
 
 Apply the patches in the order of this table.
 
@@ -42,6 +43,8 @@ Install `aarch64-unix/ntdll.so` and `wineserver-arm64` together, and run `winese
    - `make -j10 dlls/ntdll/ntdll.so dlls/win32u/win32u.so LDFLAGS='-Wl,-rpath,@loader_path/../../../lib/aarch64'`
    - `make -j10 server/wineserver LDFLAGS='-Wl,-rpath,@loader_path/../lib/aarch64 -Wl,-rpath,@loader_path/../../../lib/aarch64'`
 6. Check against the stock files: exports 305 (`ntdll.so`), 508 (`win32u.so`), 1 (`wineserver`); the same run paths; `wineserver` links `@rpath/libinotify.0.dylib`; `strings win32u.so` lists `libMoltenVK.dylib` and `libfreetype.6.dylib`.
+
+`winemac.so` builds in the same tree with `make -j10 dlls/winemac.drv/winemac.so LDFLAGS='-Wl,-rpath,@loader_path/../../../lib/aarch64'`. Rosetta bottles load `x86_64-unix/winemac.so`, so it is also built in `runtimes/crossover-wine-41303/build-x86_64`. That tree uses the step-3 configure line below plus `--host=x86_64-apple-darwin CC="clang -arch x86_64" OBJC="clang -arch x86_64" --enable-archs=x86_64`, and the run path `@loader_path/../../../lib/x86_64`. The x86_64 linker does not sign, so run `codesign -s - -f` on the result. The 2026-12-01 builds are staged with `SHA1SUMS` in `~/Ops/builds/winemac-20261201`.
 
 The 2026-11-30 build of all five patches is staged with `SHA1SUMS` in `~/Ops/builds/wine-patches-20261130`.
 
