@@ -63,7 +63,7 @@ The patch asks the kernel with `mach_vm_region` where the occupied region ends, 
 3. Configure in `runtimes/crossover-wine-41303/build-aarch64`. llvm-mingw must be on `PATH`, because configure needs a PE cross compiler for aarch64:
 
    ```
-   PATH=$HOME/Developer/SoulCalibur-VI-DXMT-Patches/toolchains/llvm-mingw-20260908-ucrt-macos-universal/bin:/opt/homebrew/opt/bison/bin:$PATH MACOSX_DEPLOYMENT_TARGET=14.0 ../src/configure --prefix=/opt/cxoffice --enable-archs=aarch64 --without-x --without-freetype --without-gnutls --without-gstreamer --without-sdl --without-vulkan --without-opencl --without-cups --without-sane --without-usb --without-pcap --without-krb5 --without-netapi --without-gphoto --without-v4l2 --without-pulse --without-oss --without-alsa --without-capi --without-dbus --without-ffmpeg --without-wayland --without-inotify --without-udev --without-unwind --without-fontconfig --without-opengl CFLAGS='-O2 -g'
+   PATH=$HOME/Developer/Crossover-Patches/toolchains/llvm-mingw-20260908-ucrt-macos-universal/bin:/opt/homebrew/opt/bison/bin:$PATH MACOSX_DEPLOYMENT_TARGET=14.0 ../src/configure --prefix=/opt/cxoffice --enable-archs=aarch64 --without-x --without-freetype --without-gnutls --without-gstreamer --without-sdl --without-vulkan --without-opencl --without-cups --without-sane --without-usb --without-pcap --without-krb5 --without-netapi --without-gphoto --without-v4l2 --without-pulse --without-oss --without-alsa --without-capi --without-dbus --without-ffmpeg --without-wayland --without-inotify --without-udev --without-unwind --without-fontconfig --without-opengl CFLAGS='-O2 -g'
    ```
 
 4. Build only `ntdll.so`, with the same `PATH` and `MACOSX_DEPLOYMENT_TARGET`:
