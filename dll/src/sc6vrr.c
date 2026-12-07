@@ -20,7 +20,7 @@
  *    while the engine renders faster.
  *
  * Settings come from sc6vrr.ini next to the exe ([sc6vrr] section, same key
- * names), so every launch method (CrossOver GUI, dll/launch.sh, wine) uses one
+ * names), so every launch method (CrossOver GUI, SoulCalibur VI.app, wine) uses one
  * file. An environment variable with the same name takes precedence, which
  * keeps the test scripts that pass `wine --env` reproducible:
  *   SC6VRR_UNCAP=1, SC6VRR_MAX_FPS=120, SC6VRR_GATE=1, SC6VRR_LOG=<Windows path>

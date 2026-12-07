@@ -1,0 +1,31 @@
+winemac: run OnMainThread() blocks inline on the main thread
+
+OnMainThread() queues its block for the main run loop and then waits for
+it. When the caller is the main thread itself, nothing can run the block,
+so the main thread waits forever. -[WineContentView viewWillDraw] reaches
+this through macdrv_update_opengl_context(), which wraps [context update]
+in OnMainThread(). Seen with ReShade_Setup_6.8.0_Addon.exe (WPF on
+wine-mono, wined3d on OpenGL) on 2026-12-01. Applies after
+win32u-d3dmetal-adapter-identity.patch, against CrossOver Preview
+27.0.0.41303 (Wine 11.21).
+
+diff --git a/dlls/winemac.drv/cocoa_event.m b/dlls/winemac.drv/cocoa_event.m
+index 581449a..18c6835 100644
+--- a/dlls/winemac.drv/cocoa_event.m
++++ b/dlls/winemac.drv/cocoa_event.m
+@@ -498,6 +498,15 @@ void OnMainThread(dispatch_block_t block)
+     dispatch_semaphore_t semaphore = NULL;
+     __block BOOL finished;
+ 
++    /* Only the main run loop runs queued requests. A main-thread caller
++     * (for example -[WineContentView viewWillDraw] updating a GL context)
++     * would wait on the semaphore below for a request it alone can run. */
++    if ([NSThread isMainThread])
++    {
++        block();
++        return;
++    }
++
+     if (!queue)
+     {
+         semaphore = dispatch_semaphore_create(0);

@@ -73,8 +73,8 @@ ${(q)cx_root}/bin/wine --bottle ${(q)bottle} \\
 
 # Wine shows the game process with its Windows command line, which ends in
 # SoulcaliburVI.exe. Wait up to 2 minutes for it to appear, then until it exits.
-for i in {1..120}; do pgrep -f -q 'SoulcaliburVI\\.exe' && break; sleep 1; done
-while pgrep -f -q 'SoulcaliburVI\\.exe'; do sleep 2; done
+for i in {1..120}; do pgrep -f -q '^[A-Za-z]:.*SoulcaliburVI[.]exe' && break; sleep 1; done
+while pgrep -f -q '^[A-Za-z]:.*SoulcaliburVI[.]exe'; do sleep 2; done
 EOF
 chmod +x "$app/Contents/MacOS/sc6-launch"
 

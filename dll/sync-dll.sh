@@ -26,7 +26,7 @@ done
 
 # The game keeps dinput8.dll open, so wait for it to exit (up to 12 hours).
 waited=0
-while pgrep -f -q '[S]oulcaliburVI.exe'; do
+while pgrep -f -q '^[A-Za-z]:.*SoulcaliburVI[.]exe'; do
   (( waited++ == 0 )) && say "game is running; installing after it exits"
   (( waited > 4320 )) && { say "game still running after 12 h; not installed"; exit 0; }
   sleep 10

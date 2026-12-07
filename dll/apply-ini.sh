@@ -4,10 +4,7 @@
 # game since 2026-11), so CrossOver GUI launches use the same settings.
 # It also makes each of those bottles load the sc6vrr dinput8.dll for
 # SoulcaliburVI.exe, because the DLL applies [sc6vrr].
-# dll/launch.sh runs this itself. Run it
-# by hand after editing [launch] when you start the game from CrossOver.
-# CrossOver resets WINELOADER and WINEDLLOVERRIDES, so the Game Mode helper
-# stays specific to dll/launch.sh.
+# Run it by hand after editing [launch] when you start the game from CrossOver.
 set -euo pipefail
 here=${0:A:h}
 repo=${here:h}
@@ -70,7 +67,6 @@ print -rl -- "  "${^sc6_launch_env}
 [[ $(stat -f %m:%z "$sc6_ini") == $stamp ]] && break
 sleep 1
 done
-# The [optimizations] toggles that d3d11.dll cannot apply itself
-# (PostProcessingOff, in Engine.ini)
+# PostProcessingOff, which changes the game's Engine.ini
 "$repo/config/apply-optimizations.sh" || print -u2 "config/apply-optimizations.sh failed"
 

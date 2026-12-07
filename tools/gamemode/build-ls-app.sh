@@ -45,7 +45,7 @@ bundle_id=${SC6_BUNDLE_ID:-local.sc6vrr.soulcalibur6}
 app="$out_dir/SoulCalibur VI.app"
 game="$app/Contents/Helpers/SoulCalibur VI Game.app"
 dxmt_files=(x86_64-windows/{d3d10core,d3d11,dxgi,winemetal,nvapi64,nvngx}.dll x86_64-unix/winemetal.so)
-pgrep -f -q '[S]oulcaliburVI' && { print -u2 "Quit SoulCalibur VI before rebuilding its bundle."; exit 1; }
+pgrep -f -q '^[A-Za-z]:.*SoulcaliburVI[.]exe' && { print -u2 "Quit SoulCalibur VI before rebuilding its bundle."; exit 1; }
 [[ -f $win64/SoulcaliburVI.exe ]] || { print -u2 "The game is missing: $win64/SoulcaliburVI.exe"; exit 1; }
 
 # Capture the environment that CrossOver gives the first Wine process.
@@ -61,8 +61,8 @@ chmod +x "$work/dump.sh"
 [[ -s $work/env.txt ]] || { print -u2 "Could not capture CrossOver's Wine environment."; exit 1; }
 loader=$(grep '^CX_WINELOADER=' "$work/env.txt" | cut -d= -f2-)
 
-# The presentation settings, shared with dll/launch.sh. This also checks that
-# Preview's DXMT matches the staged custom build.
+# The presentation settings. This also checks that Preview's lib/dxmt
+# matches the installed Mullion build.
 source "$repo/tools/gamemode/launch-env.sh"
 # Keep only the fixed values; the launcher adds the [launch] values each time.
 sc6_env_list=("WINEDLLOVERRIDES=d3d11,dxgi,winemetal=b" "CX_GRAPHICS_BACKEND=dxmt")

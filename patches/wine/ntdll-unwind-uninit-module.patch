@@ -1,0 +1,38 @@
+ntdll: initialise module in x86_64 virtual_unwind and guard the leaf data store
+
+Ported from dappermint/winecx (branch wine1119), commit
+d83e9752e041b5ec5f453ff06bc82e8625e02788 ("apply the winecx-gptk patch set"),
+only its two ntdll hunks (dlls/ntdll/signal_x86_64.c, dlls/ntdll/unwind.c).
+Applies after ntdll-macos-skip-mapped-region.patch, against CrossOver Preview
+27.0.0.41303 (Wine 11.21).
+
+If LdrFindEntryForAddress() fails it leaves module unset, so the later !module
+test read stack garbage and Wine could call a host (macOS) personality routine
+as a Windows language handler, recursing until the stack overflowed.
+
+diff --git a/dlls/ntdll/signal_x86_64.c b/dlls/ntdll/signal_x86_64.c
+index 8da7100..8acf30e 100644
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -166,7 +166,7 @@ WINE_DECLARE_DEBUG_CHANNEL(relay);
+  */
+ static NTSTATUS virtual_unwind( ULONG type, DISPATCHER_CONTEXT *dispatch, CONTEXT *context )
+ {
+-    LDR_DATA_TABLE_ENTRY *module;
++    LDR_DATA_TABLE_ENTRY *module = NULL;
+     NTSTATUS status;
+ 
+     dispatch->ImageBase = 0;
+diff --git a/dlls/ntdll/unwind.c b/dlls/ntdll/unwind.c
+index f070734..e86dbda 100644
+--- a/dlls/ntdll/unwind.c
++++ b/dlls/ntdll/unwind.c
+@@ -2092,7 +2092,7 @@ NTSTATUS WINAPI RtlVirtualUnwind2( ULONG type, ULONG_PTR base, ULONG_PTR pc,
+     {
+         context->Rip = *(ULONG64 *)context->Rsp;
+         context->Rsp += sizeof(ULONG64);
+-        if (type) *data = NULL;
++        if (type && data) *data = NULL;
+         if (handler_ret) *handler_ret = NULL;
+         return STATUS_SUCCESS;
+     }
