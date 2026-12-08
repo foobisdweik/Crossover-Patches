@@ -1,0 +1,112 @@
+wineserver: never wait forever for a client's mach port (Wine 12.0-rc1 + CrossOver 41303).
+Apply with `git apply` from the wine root (runtimes/wine-12.0-rc1).
+
+Problem: upstream 9b6b277d55c ("server: Support receiving mach ports from the
+clients") reads client port messages with a blocking mach_msg_receive in the
+single-threaded wineserver. It also drops a message whose thread belongs to a
+different process than the one making the request. When two programs start at
+once (CrossOver runs winemenubuilder and assocscan together), the server can
+receive and drop the second program's ports while it serves the first. It then
+waits forever for those ports, and every program in the bottle hangs.
+Seen 2026-12-07 in the Tekken 8 and LLP-Test bottles: wineserver main thread in
+req_init_process_done -> init_process_tracing -> thread_get_inflight_mach_port
+-> mach_msg_receive.
+
+Fix:
+1. Keep a message for another live thread in that thread's own inflight list
+   instead of dropping it.
+2. Wait at most 1000 ms in total (MACH_RCV_TIMEOUT). On timeout, log
+   "no mach port message" to stderr and return no port. init_process_tracing
+   then refuses only that process; the server keeps running.
+
+Limitation: a client can now file a port under another process's thread id.
+Wine clients of one wineserver already trust each other, so this is not a new
+boundary.
+
+diff --git a/server/mach.c b/server/mach.c
+index 32de450f4d3..ae951c8d99e 100644
+--- a/server/mach.c
++++ b/server/mach.c
+@@ -27,6 +27,7 @@
+ #include <signal.h>
+ #include <stdarg.h>
+ #include <sys/types.h>
++#include <time.h>
+ #include <unistd.h>
+ #ifdef HAVE_SYS_SYSCTL_H
+ #include <sys/sysctl.h>
+@@ -171,8 +172,12 @@ int send_client_mach_port( struct process *process, mach_port_t port, obj_handle
+     return 0;
+ }
+ 
+-/* receive a mach port from a client process */
+-static int receive_mach_port( struct process *process )
++/* longest total time a request waits for its client's mach port message */
++#define INFLIGHT_PORT_TIMEOUT_MS 1000
++
++/* receive a mach port from a client process
++ * returns 0 when a message was read (stored or ignored), -1 on error or timeout */
++static int receive_mach_port( struct process *process, mach_msg_timeout_t timeout )
+ {
+     struct
+     {
+@@ -190,7 +195,17 @@ static int receive_mach_port( struct process *process )
+     msg.header.msgh_remote_port = MACH_PORT_NULL;
+     msg.header.msgh_local_port  = server_mach_port;
+ 
+-    if ((ret = mach_msg_receive( &msg.header )) != MACH_MSG_SUCCESS)
++    /* never block the whole server: a client that does not send its port must
++     * not freeze every other process of the prefix */
++    ret = mach_msg( &msg.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(msg),
++                    server_mach_port, timeout, MACH_PORT_NULL );
++    if (ret == MACH_RCV_TIMED_OUT)
++    {
++        fprintf( stderr, "wineserver: process %04x (unix pid %d): no mach port message after %u ms\n",
++                 process->id, process->unix_pid, INFLIGHT_PORT_TIMEOUT_MS );
++        return -1;
++    }
++    if (ret != MACH_MSG_SUCCESS)
+     {
+         fprintf( stderr, "Protocol error: process %04x: ret 0x%08x", process->id, ret );
+         kill_process( process, 1 );
+@@ -201,7 +216,10 @@ static int receive_mach_port( struct process *process )
+     if (msg.header.msgh_size != offsetof(typeof(msg), trailer)) return 0;
+     if (!MACH_PORT_VALID(port = msg.header.msgh_remote_port)) return 0;
+ 
+-    if (!(thread = get_thread_from_id( msg.tid )) || thread->process != process || thread->state == TERMINATED)
++    /* the message may belong to another process that started at the same time:
++     * keep it in its own thread's list instead of dropping it, or that process
++     * would wait forever for a port that was thrown away */
++    if (!(thread = get_thread_from_id( msg.tid )) || thread->state == TERMINATED)
+     {
+         if (debug_level) fprintf( stderr, "%04x: *port* %d <- %d bad thread id\n", msg.tid, msg.handle, port );
+         mach_port_deallocate( mach_task_self(), port );
+@@ -225,10 +243,13 @@ static void clear_inflight_port( struct inflight_port *port )
+ mach_port_t thread_get_inflight_mach_port( struct thread *thread, mach_port_t client )
+ {
+     struct inflight_port *port;
++    struct timespec start, now;
++    long elapsed_ms;
+ 
+     if (!MACH_PORT_VALID(client)) return MACH_PORT_NULL;
+ 
+-    do
++    clock_gettime( CLOCK_MONOTONIC, &start );
++    for (;;)
+     {
+         if ((port = find_inflight_port( thread, client )))
+         {
+@@ -236,7 +257,12 @@ mach_port_t thread_get_inflight_mach_port( struct thread *thread, mach_port_t cl
+             clear_inflight_port( port );
+             return ret;
+         }
+-    } while (!receive_mach_port( thread->process ));  /* in case it is still in the socket buffer */
++        /* in case it is still in the message queue */
++        clock_gettime( CLOCK_MONOTONIC, &now );
++        elapsed_ms = (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000;
++        if (elapsed_ms >= INFLIGHT_PORT_TIMEOUT_MS) elapsed_ms = INFLIGHT_PORT_TIMEOUT_MS;
++        if (receive_mach_port( thread->process, INFLIGHT_PORT_TIMEOUT_MS - elapsed_ms )) break;
++    }
+     return MACH_PORT_NULL;
+ }
+ 
