@@ -13,6 +13,16 @@ These patches change CrossOver Preview's own Wine. They apply to the CrossOver s
 
 Apply the patches in the order of this table.
 
+## Wine 12.0-rc1 patches
+
+These patches apply to our Wine 12.0-rc1 tree with CrossOver 41303's changes merged in (`runtimes/wine-12.0-rc1`, branch `cx-rc1`). Apply each one with `git apply` from that tree's root.
+
+| Patch | Fixes | Installed file |
+| --- | --- | --- |
+| `wineserver-mach-port-timeout.patch` | A whole bottle froze when two programs started at once, for example CrossOver's menu scan and file-type scan. When a program starts, it sends the wineserver two mach ports. Upstream commit 9b6b277d55c threw away a port message that belonged to a different process from the one the server was serving, and then waited for it with no time limit. The server now keeps such a message for its own thread and waits at most 1000 ms. A program whose ports never arrive is refused and logs `no mach port message`, and the rest of the bottle keeps running | `bin/wineserver-x86` and `bin/wineserver-arm64`. Built and installed 2026-12-07 |
+
+Build the wineservers with `runtimes/wine-12.0-rc1-notes/build-rc1.sh x86 server` and `build-rc1.sh arm64 server`, then sign each with `codesign -f -s -`. The x86_64 linker does not sign. To replace a wineserver while a bottle runs, copy the new file next to it and rename it into place, so the running server keeps its old file. The 2026-12-07 build is recorded in `~/Ops/builds/wineserver-mach-timeout-20261207` (`wineserver-x86` sha1 `7a4f778a`, `wineserver-arm64` sha1 `eb61eb3c`). The previous rc1 wineservers are in `~/Ops/backups/crossover-preview-41303-wineserver-rc1-20261207-224045`.
+
 ## msync patch: install rules
 
 The msync patch changes memory that `ntdll.so` and `wineserver` share. Each msync object now holds two 16-bit waiter counts instead of one 32-bit count, and a thread's slot can hold a new value 3 ("asleep while the server registers the wait"). The wire protocol does not change, but a mixed set is unsafe:
